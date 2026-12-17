@@ -40,6 +40,10 @@ python3 imessage-wrapped.py 2023   # any year with data
 python3 imessage-wrapped.py --csv                        # saves imessage-wrapped-<year>.csv
 python3 imessage-wrapped.py 2024 --csv                   # specific year, default filename
 python3 imessage-wrapped.py 2024 --csv my-stats.csv      # specific year and filename
+
+# Make a shareable card (totals only, no contact names)
+python3 imessage-wrapped.py --card                       # saves imessage-wrapped-<year>.png
+python3 imessage-wrapped.py 2024 --card my-year.png      # specific year and filename
 ```
 
 ## What You'll See
@@ -49,9 +53,13 @@ python3 imessage-wrapped.py 2024 --csv my-stats.csv      # specific year and fil
 - **Your reaction style** — are you a 👍 person or a ❤️ person?
 - **Custom emoji reactions** (iOS 17+)
 - **Monthly message volume** — see your chattiest months
+- **When you text** — your busiest hour, and whether you're an early bird or a night owl
+- **Longest streaks** — most days in a row that you and someone both texted, in one-on-one chats
 - **Top reactions overall** — what emoji fly around your conversations
-- **Top 5 most texted** — your most frequent contacts over the year (with names from Contacts if available)
-- **Top 5 by month** — see how your top contacts change each month (with names from Contacts if available)
+- **Blue vs. green bubbles** — your iMessage/SMS split, and your top green bubble contacts
+- **Top 10 most texted** — your most frequent contacts over the year (with names from Contacts if available)
+- **Top 10 by month** — see how your top contacts change each month (with names from Contacts if available)
+- **Shareable card** — your headline numbers as an image, with `--card`
 
 ## Privacy
 
@@ -69,7 +77,7 @@ Your iMessage history lives in a SQLite database at:
 
 The script queries this database (read-only) to extract stats. Some fun quirks of the schema:
 
-- **Dates** are stored as nanoseconds since January 1, 2001 (Apple's epoch)
+- **Dates** are stored as nanoseconds since January 1, 2001 (Apple's epoch), and the script converts them to your Mac's time zone
 - **Reactions** are stored as separate messages with `associated_message_type` codes:
   - 2000 = ❤️ Loved
   - 2001 = 👍 Liked
@@ -87,4 +95,4 @@ MIT — do whatever you want with it.
 
 [Jake Spurlock](https://jakespurlock.com) — I built this in 30 minutes after my daughter said "I bet Dad could write this."
 
-Blog post: [I Built My Own iMessage Wrapped](https://jakespurlock.com/2026/02/i-built-my-own-imessage-wrapped/)
+Blog post: [I Built My Own iMessage Wrapped](https://jakespurlock.com/2026/02/i-built-my-own-imessage-wrapped-and-so-can-you/)

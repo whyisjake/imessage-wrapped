@@ -2,7 +2,7 @@
 """
 iMessage Wrapped — Your year in emoji and reactions
 
-Usage: python3 imessage-wrapped.py [year] [--csv [filename.csv]]
+Usage: python3 imessage-wrapped.py [year] [--csv [filename.csv]] [--card [filename.png]]
 Default: Current year - 1
 
 Requires: Full Disk Access for Terminal
@@ -10,33 +10,46 @@ Requires: Full Disk Access for Terminal
 """
 
 import csv
+import shutil
 import sqlite3
+import subprocess
 import sys
-from datetime import datetime
+import tempfile
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
-# Parse arguments: optional year, optional --csv flag with optional filename
-_args = sys.argv[1:]
-_csv_flag = "--csv" in _args
-_csv_index = _args.index("--csv") if _csv_flag else -1
-_csv_filename = None
-if _csv_flag:
-    # Check if a filename follows --csv (not a year or another flag)
-    if (_csv_index + 1 < len(_args)
-            and not _args[_csv_index + 1].startswith("--")
-            and not _args[_csv_index + 1].isdigit()):
-        _csv_filename = _args[_csv_index + 1]
-        _args = [a for i, a in enumerate(_args) if i not in (_csv_index, _csv_index + 1)]
-    else:
-        _args = [a for i, a in enumerate(_args) if i != _csv_index]
+def pop_flag(args, flag):
+    """Remove a flag and its optional filename from args. Returns (present, filename)."""
+    if flag not in args:
+        return False, None
+    i = args.index(flag)
+    args.pop(i)
+    # A year or another flag after this one is not a filename
+    if i < len(args) and not args[i].startswith("--") and not args[i].isdigit():
+        return True, args.pop(i)
+    return True, None
 
-YEAR = int(_args[0]) if _args else datetime.now().year - 1
-CSV_EXPORT = _csv_flag
+
 DB_PATH = Path.home() / "Library/Messages/chat.db"
 CONTACTS_DB_PATH = Path.home() / "Library/Application Support/AddressBook/AddressBook-v22.abcddb"
 
 # iMessage stores dates as nanoseconds since 2001-01-01
 APPLE_EPOCH_OFFSET = 978307200
+
+# SQL expression for a message's date and time in this Mac's time zone
+LOCAL_TIME = f"datetime(date/1000000000 + {APPLE_EPOCH_OFFSET}, 'unixepoch', 'localtime')"
+
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+# Texting style by the hours you send the most per hour
+TEXTING_STYLES = [
+    ("🌅 Early bird", range(5, 9)),
+    ("☀️ Daytime texter", range(9, 17)),
+    ("🌆 Evening texter", range(17, 22)),
+    ("🦉 Night owl", [22, 23, 0, 1, 2, 3, 4]),
+]
 
 # Tapback type mapping
 TAPBACKS = {
@@ -64,10 +77,11 @@ def get_db():
 def date_filter(year):
     """SQL WHERE clause for filtering by year."""
     return f"""
-        datetime(date/1000000000 + {APPLE_EPOCH_OFFSET}, 'unixepoch') >= '{year}-01-01'
-        AND datetime(date/1000000000 + {APPLE_EPOCH_OFFSET}, 'unixepoch') < '{year + 1}-01-01'
+        {LOCAL_TIME} >= '{year}-01-01'
+        AND {LOCAL_TIME} < '{year + 1}-01-01'
     """
 
+@lru_cache(maxsize=None)
 def get_contact_name(contact_id):
     """
     Look up a contact's name from the Contacts database.
@@ -161,8 +175,147 @@ def write_csv(csv_rows, year, filename=None):
     print(f"\n📄 CSV saved to {filename}")
 
 
-def main():
-    print(f"\n🎁 iMessage Wrapped {YEAR}\n")
+def format_hour(hour):
+    """12-hour label, e.g. 0 -> 12 AM, 15 -> 3 PM."""
+    return f"{hour % 12 or 12} {'AM' if hour < 12 else 'PM'}"
+
+
+def get_hourly_sent(cur, year):
+    """Messages you sent in each local hour of the day, as a 24-item list."""
+    cur.execute(f"""
+        SELECT CAST(strftime('%H', {LOCAL_TIME}) AS INTEGER) as hour, COUNT(*)
+        FROM message
+        WHERE {date_filter(year)} AND associated_message_type = 0 AND is_from_me = 1
+        GROUP BY hour
+    """)
+    counts = dict(cur.fetchall())
+    return [counts.get(hour, 0) for hour in range(24)]
+
+
+def texting_style(hourly):
+    """Name the part of the day with the highest hourly send rate."""
+    return max(TEXTING_STYLES, key=lambda s: sum(hourly[h] for h in s[1]) / len(s[1]))[0]
+
+
+def longest_streak(days):
+    """Longest run of consecutive dates. Returns (length, first day, last day)."""
+    best = (0, None, None)
+    start = previous = None
+    for day in sorted(days):
+        if previous is None or day - previous != timedelta(days=1):
+            start = day
+        previous = day
+        length = (day - start).days + 1
+        if length > best[0]:
+            best = (length, start, day)
+    return best
+
+
+def get_streaks(cur, year, limit=5):
+    """
+    Longest daily streaks in one-on-one chats: [(name, length, first day, last day)].
+    A day counts only if you both sent a message, so automated texts don't qualify.
+    """
+    cur.execute(f"""
+        SELECT h.id, date({LOCAL_TIME}) as day
+        FROM message m
+        JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+        JOIN chat_handle_join chj ON cmj.chat_id = chj.chat_id
+        JOIN handle h ON chj.handle_id = h.ROWID
+        WHERE {date_filter(year)}
+        AND m.associated_message_type = 0
+        AND cmj.chat_id IN (
+            SELECT chat_id FROM chat_handle_join GROUP BY chat_id HAVING COUNT(*) = 1
+        )
+        GROUP BY h.id, day
+        HAVING MIN(m.is_from_me) = 0 AND MAX(m.is_from_me) = 1
+    """)
+    # Merge by name so someone's phone number and email count as one person
+    days = defaultdict(set)
+    for contact, day in cur.fetchall():
+        days[get_contact_name(contact)].add(date.fromisoformat(day))
+    streaks = [(name, *longest_streak(d)) for name, d in days.items()]
+    streaks = [s for s in streaks if s[1] >= 2]
+    return sorted(streaks, key=lambda s: -s[1])[:limit]
+
+
+def build_card_svg(year, headline, stats, reactions):
+    """
+    Build the shareable card. It must never include contact names.
+
+    headline is (number, caption), stats is [(label, value)], and reactions is
+    [(emoji, count)]. Uses Arial because sips ignores bold for Helvetica.
+    """
+    parts = []
+
+    def text(x, y, size, content, opacity=1, extra=""):
+        parts.append(
+            f'<text x="{x}" y="{y}" font-size="{size}" fill="#ffffff" '
+            f'fill-opacity="{opacity}" {extra}>{content}</text>'
+        )
+
+    bold = 'font-weight="700"'
+    number, caption = headline
+    text(100, 140, 48, f"My iMessage Wrapped {year}", extra=bold)
+    text(92, 390, 250, number, extra=bold)
+    text(100, 465, 42, caption)
+    for i, (label, value) in enumerate(stats):
+        y = 600 + i * 86
+        text(100, y, 38, label, opacity=0.8)
+        text(980, y, 48, value, extra=f'{bold} text-anchor="end"')
+    if reactions:
+        text(100, 1120, 32, "My top reactions", opacity=0.8)
+    for i, (emoji, count) in enumerate(reactions[:3]):
+        # The trailing space stops sips from clipping the emoji
+        text(100 + i * 300, 1190, 52, f"{emoji} ", extra='xml:space="preserve"')
+        text(175 + i * 300, 1190, 48, f"{count:,}", extra=bold)
+    text(100, 1285, 28, "github.com/whyisjake/imessage-wrapped", opacity=0.7)
+
+    body = "\n".join(parts)
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1350" viewBox="0 0 1080 1350">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#0a5fd8"/><stop offset="1" stop-color="#5b2bb5"/>
+</linearGradient></defs>
+<rect width="1080" height="1350" fill="url(#bg)"/>
+<g font-family="Arial, sans-serif">
+{body}
+</g>
+</svg>
+"""
+
+
+def write_card(svg, year, filename=None):
+    """Save the card as a PNG using macOS's built-in sips, or as an SVG."""
+    target = Path(filename or f"imessage-wrapped-{year}.png")
+    if target.suffix.lower() != ".svg":
+        target = target.with_suffix(".png")
+        with tempfile.TemporaryDirectory() as tmp:
+            source, rendered = Path(tmp) / "card.svg", Path(tmp) / "card.png"
+            source.write_text(svg, encoding="utf-8")
+            try:
+                subprocess.run(
+                    ["sips", "-s", "format", "png", str(source), "--out", str(rendered)],
+                    check=True, capture_output=True,
+                )
+            except (OSError, subprocess.CalledProcessError):
+                pass
+            if rendered.exists():
+                shutil.copyfile(rendered, target)
+                print(f"\n🖼️  Card saved to {target}")
+                return
+        target = target.with_suffix(".svg")
+        print("\n⚠️  This Mac couldn't make a PNG, so the card is an SVG.")
+    target.write_text(svg, encoding="utf-8")
+    print(f"\n🖼️  Card saved to {target}")
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    csv_export, csv_filename = pop_flag(args, "--csv")
+    card_export, card_filename = pop_flag(args, "--card")
+    year = int(args[0]) if args else datetime.now().year - 1
+
+    print(f"\n🎁 iMessage Wrapped {year}\n")
     print("=" * 40)
 
     db = get_db()
@@ -177,12 +330,12 @@ def main():
             SUM(CASE WHEN is_from_me = 1 THEN 1 ELSE 0 END) as sent,
             SUM(CASE WHEN is_from_me = 0 THEN 1 ELSE 0 END) as received
         FROM message
-        WHERE {date_filter(YEAR)} AND associated_message_type = 0
+        WHERE {date_filter(year)} AND associated_message_type = 0
     """)
     total, sent, received = cur.fetchone()
 
     if total == 0:
-        print(f"No messages found for {YEAR}.")
+        print(f"No messages found for {year}.")
         print("Try a different year: python3 imessage-wrapped.py 2024")
         sys.exit(0)
 
@@ -202,7 +355,7 @@ def main():
             SUM(CASE WHEN is_from_me = 1 THEN 1 ELSE 0 END) as given,
             SUM(CASE WHEN is_from_me = 0 THEN 1 ELSE 0 END) as received
         FROM message
-        WHERE {date_filter(YEAR)} AND associated_message_type >= 2000
+        WHERE {date_filter(year)} AND associated_message_type >= 2000
     """)
     given, got = cur.fetchone()
     given = given or 0
@@ -221,18 +374,17 @@ def main():
     cur.execute(f"""
         SELECT associated_message_type, COUNT(*) as cnt
         FROM message
-        WHERE {date_filter(YEAR)}
+        WHERE {date_filter(year)}
         AND associated_message_type BETWEEN 2000 AND 2005
         AND is_from_me = 1
         GROUP BY associated_message_type
         ORDER BY cnt DESC
     """)
-    rows = cur.fetchall()
-    if rows:
-        for row in rows:
-            emoji = TAPBACKS.get(row[0], "?")
-            print(f"   {emoji}  {row[1]:,}")
-            csv_rows.append(("Reaction Style", emoji, row[1]))
+    reaction_style = [(TAPBACKS.get(code, "?"), cnt) for code, cnt in cur.fetchall()]
+    if reaction_style:
+        for emoji, cnt in reaction_style:
+            print(f"   {emoji}  {cnt:,}")
+            csv_rows.append(("Reaction Style", emoji, cnt))
     else:
         print("   (no reactions given)")
 
@@ -240,7 +392,7 @@ def main():
     cur.execute(f"""
         SELECT associated_message_emoji, COUNT(*) as cnt
         FROM message
-        WHERE {date_filter(YEAR)}
+        WHERE {date_filter(year)}
         AND associated_message_emoji IS NOT NULL
         AND is_from_me = 1
         GROUP BY associated_message_emoji
@@ -258,22 +410,42 @@ def main():
     print(f"\n📈 Messages by Month")
     cur.execute(f"""
         SELECT
-            strftime('%m', datetime(date/1000000000 + {APPLE_EPOCH_OFFSET}, 'unixepoch')) as month,
+            strftime('%m', {LOCAL_TIME}) as month,
             COUNT(*) as cnt
         FROM message
-        WHERE {date_filter(YEAR)} AND associated_message_type = 0
+        WHERE {date_filter(year)} AND associated_message_type = 0
         GROUP BY month
         ORDER BY month
     """)
-    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     data = {row[0]: row[1] for row in cur.fetchall()}
     max_cnt = max(data.values()) if data else 1
 
-    for i, name in enumerate(months, 1):
+    for i, name in enumerate(MONTHS, 1):
         cnt = data.get(f"{i:02d}", 0)
         bar = "█" * int(20 * cnt / max_cnt) if cnt else ""
         print(f"   {name}  {bar} {cnt:,}")
         csv_rows.append(("Messages by Month", name, cnt))
+
+    # --- Time of day (sent) ---
+    hourly = get_hourly_sent(cur, year)
+    if sent:
+        peak = hourly.index(max(hourly))
+        spark = "".join("▁▂▃▄▅▆▇█"[round(7 * cnt / hourly[peak])] for cnt in hourly)
+        print(f"\n⏰ When You Text")
+        print(f"   {texting_style(hourly)}")
+        print(f"   Busiest hour: {format_hour(peak)}  ({hourly[peak]:,} sent)")
+        print(f"   {spark}")
+        print(f"   12a   6a    12p   6p")
+        for hour, cnt in enumerate(hourly):
+            csv_rows.append(("Sent by Hour", format_hour(hour), cnt))
+
+    # --- Streaks ---
+    streaks = get_streaks(cur, year)
+    if streaks:
+        print(f"\n🔥 Longest Streaks (days in a row you both texted)")
+        for name, length, first, last in streaks:
+            print(f"   {name}  {length} days  ({first:%b %d} – {last:%b %d})")
+            csv_rows.append(("Streaks (days)", name, length))
 
     # --- Top reactions overall ---
     print(f"\n🌟 Top Reactions (All)")
@@ -291,7 +463,7 @@ def main():
             ) as emoji,
             COUNT(*) as cnt
         FROM message
-        WHERE {date_filter(YEAR)} AND associated_message_type >= 2000
+        WHERE {date_filter(year)} AND associated_message_type >= 2000
         GROUP BY emoji
         HAVING emoji IS NOT NULL
         ORDER BY cnt DESC
@@ -307,7 +479,7 @@ def main():
             service,
             COUNT(*) as cnt
         FROM message
-        WHERE {date_filter(YEAR)} AND associated_message_type = 0
+        WHERE {date_filter(year)} AND associated_message_type = 0
         AND service IS NOT NULL
         GROUP BY service
         ORDER BY cnt DESC
@@ -334,7 +506,7 @@ def main():
         JOIN chat c ON cmj.chat_id = c.ROWID
         JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
         JOIN handle h ON chj.handle_id = h.ROWID
-        WHERE {date_filter(YEAR)}
+        WHERE {date_filter(year)}
         AND m.associated_message_type = 0
         AND m.service = 'SMS'
         GROUP BY h.id
@@ -359,7 +531,7 @@ def main():
         JOIN chat c ON cmj.chat_id = c.ROWID
         JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
         JOIN handle h ON chj.handle_id = h.ROWID
-        WHERE {date_filter(YEAR)} AND m.associated_message_type = 0
+        WHERE {date_filter(year)} AND m.associated_message_type = 0
         GROUP BY h.id
         ORDER BY cnt DESC
         LIMIT 10
@@ -375,7 +547,7 @@ def main():
 
     # --- Top 10 most texted by month ---
     print(f"\n📅 Top 10  Most Texted by Month")
-    for i, month_name in enumerate(months, 1):
+    for i, month_name in enumerate(MONTHS, 1):
         month_str = f"{i:02d}"
         cur.execute(f"""
             SELECT
@@ -386,9 +558,9 @@ def main():
             JOIN chat c ON cmj.chat_id = c.ROWID
             JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
             JOIN handle h ON chj.handle_id = h.ROWID
-            WHERE {date_filter(YEAR)}
+            WHERE {date_filter(year)}
             AND m.associated_message_type = 0
-            AND strftime('%m', datetime(m.date/1000000000 + {APPLE_EPOCH_OFFSET}, 'unixepoch')) = '{month_str}'
+            AND strftime('%m', {LOCAL_TIME}) = '{month_str}'
             GROUP BY h.id
             ORDER BY cnt DESC
             LIMIT 10
@@ -405,8 +577,27 @@ def main():
     print(f"📊 Data from ~/Library/Messages/chat.db")
     print(f"🕐 Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
 
-    if CSV_EXPORT:
-        write_csv(csv_rows, YEAR, _csv_filename)
+    if csv_export:
+        write_csv(csv_rows, year, csv_filename)
+
+    if card_export:
+        busiest_month = max(range(12), key=lambda i: data.get(f"{i + 1:02d}", 0))
+        if streaks:
+            headline = (streaks[0][1], "days in a row texting the same person")
+            stats = [("Messages", f"{total:,}")]
+        else:
+            headline = (f"{total:,}", "messages sent and received")
+            stats = []
+        stats += [
+            ("Sent", f"{sent:,}"),
+            ("Received", f"{received:,}"),
+            ("Reactions given", f"{given:,}"),
+            ("Busiest month", MONTHS[busiest_month]),
+        ]
+        if sent:
+            stats.append(("Busiest hour", format_hour(peak)))
+        svg = build_card_svg(year, headline, stats, reaction_style)
+        write_card(svg, year, card_filename)
 
     db.close()
 
