@@ -324,6 +324,13 @@ class GroupTest(ReportTest):
             self.messages.message(chat, datetime(2025, 5, 1, 9))
         self.assertEqual(self.section("Top Groups"), {"New name": "2"})
 
+    def test_same_name_merges_only_with_same_members(self):
+        for group_id, members in [("G1", (ANN, BOB)), ("G2", (BOB, ANN)), ("G3", (ANN, "+15035550003"))]:
+            chat = self.messages.chat(*members, name="Team", group_id=group_id)
+            self.messages.message(chat, datetime(2025, 5, 1, 9))
+        rows = [row[1:] for row in self.run_csv() if row[0] == "Top Groups"]
+        self.assertEqual(rows, [["Team", "2"], ["Team", "1"]])
+
     def test_database_without_newer_columns(self):
         self.messages.db.close()
         self.script.DB_PATH = self.dir / "old.db"

@@ -279,18 +279,26 @@ def get_groups(cur, year, contacts, limit=10):
         chats[group].add(chat_id)
         if name:
             names[group] = name  # Later chats replace earlier names
-    busiest = sorted(messages, key=lambda group: -len(messages[group]))[:limit]
-    return [(names.get(group) or describe_members(cur, chats[group], contacts), len(messages[group]))
-            for group in busiest]
+    # It can also split one without linking the parts, so merge by name and members too
+    merged = defaultdict(set)
+    for group, message_ids in messages.items():
+        members = get_members(cur, chats[group], contacts)
+        merged[names.get(group) or describe_members(members), members or group].update(message_ids)
+    busiest = sorted(merged.items(), key=lambda item: -len(item[1]))[:limit]
+    return [(name, len(message_ids)) for (name, _), message_ids in busiest]
 
 
-def describe_members(cur, chat_ids, contacts):
-    """Name an unnamed group after its members, e.g. "Ann, Bob, Cy +2"."""
+def get_members(cur, chat_ids, contacts):
+    """Names of everyone in these chats, sorted."""
     cur.execute(f"""
         SELECT h.id FROM chat_handle_join chj JOIN handle h ON chj.handle_id = h.ROWID
         WHERE chj.chat_id IN ({",".join(map(str, chat_ids))})
     """)
-    members = sorted({get_contact_name(address, contacts) for (address,) in cur.fetchall()})
+    return tuple(sorted({get_contact_name(address, contacts) for (address,) in cur.fetchall()}))
+
+
+def describe_members(members):
+    """Name an unnamed group after its members, e.g. "Ann, Bob, Cy +2"."""
     extra = f" +{len(members) - 3}" if len(members) > 3 else ""
     return ", ".join(members[:3]) + extra if members else "Unnamed group"
 
