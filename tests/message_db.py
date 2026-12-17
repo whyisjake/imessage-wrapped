@@ -25,7 +25,7 @@ class MessageDB:
         self.db.executescript(f"""
             CREATE TABLE message (date INTEGER, is_from_me INTEGER, service TEXT,
                 associated_message_type INTEGER, associated_message_emoji TEXT,
-                text TEXT, attributedBody BLOB);
+                text TEXT, attributedBody BLOB, item_type INTEGER);
             CREATE TABLE handle (id TEXT, service TEXT);
             CREATE TABLE chat (style INTEGER, display_name TEXT{group_column});
             CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
@@ -46,12 +46,12 @@ class MessageDB:
         return chat_id
 
     def message(self, chat_id, when, sent=False, service="iMessage", kind=0, emoji=None,
-                text=None, body=None):
+                text=None, body=None, item_type=0):
         """Add a message at a local datetime."""
         date = (int(when.timestamp()) - APPLE_EPOCH_OFFSET) * 1_000_000_000
         message_id = self.db.execute(
-            "INSERT INTO message VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (date, int(sent), service, kind, emoji, text, body)).lastrowid
+            "INSERT INTO message VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (date, int(sent), service, kind, emoji, text, body, item_type)).lastrowid
         self.db.execute("INSERT INTO chat_message_join VALUES (?, ?, ?)", (chat_id, message_id, date))
         return message_id
 

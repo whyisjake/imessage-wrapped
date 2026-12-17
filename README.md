@@ -69,6 +69,7 @@ python3 imessage-wrapped.py 2024 --card my-year.png      # specific year and fil
 ### How things are counted
 
 - **Contact rankings** count one-on-one chats only. Group messages count toward your totals and the group ranking, not toward each member.
+- **Group events**, such as renames and people joining, aren't counted as messages.
 - **People** with several phone numbers or emails in Contacts are combined.
 - **A conversation** ends after 8 quiet hours. The next message starts a new one.
 - **A reply** is the first message after the other person's, within 8 hours.

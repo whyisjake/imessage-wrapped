@@ -44,6 +44,9 @@ APPLE_EPOCH_OFFSET = 978307200
 # SQL expression for a message's date and time in this Mac's time zone
 LOCAL_TIME = f"datetime(date/1000000000 + {APPLE_EPOCH_OFFSET}, 'unixepoch', 'localtime')"
 
+# Reactions, and group events such as renames and people joining, are also stored as rows
+IS_MESSAGE = "(associated_message_type = 0 AND COALESCE(item_type, 0) = 0)"
+
 # Codes 2000-2007 add a reaction. 3000-3007 record that one was removed.
 IS_REACTION = "associated_message_type BETWEEN 2000 AND 2007"
 
@@ -192,7 +195,7 @@ def get_direct_messages(cur, year, contacts):
         JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
         JOIN handle h ON chj.handle_id = h.ROWID
         WHERE {period_filter(start, f"{year + 1}-01-01")}
-        AND m.associated_message_type = 0 AND c.style = {DIRECT_CHAT}
+        AND {IS_MESSAGE} AND c.style = {DIRECT_CHAT}
         ORDER BY m.date, m.ROWID
     """)
     messages = {}
@@ -208,9 +211,9 @@ def get_totals(cur, start, end):
     """Headline counts for a period, in display order."""
     cur.execute(f"""
         SELECT
-            COUNT(CASE WHEN associated_message_type = 0 THEN 1 END),
-            COUNT(CASE WHEN associated_message_type = 0 AND is_from_me = 1 THEN 1 END),
-            COUNT(CASE WHEN associated_message_type = 0 AND is_from_me = 0 THEN 1 END),
+            COUNT(CASE WHEN {IS_MESSAGE} THEN 1 END),
+            COUNT(CASE WHEN {IS_MESSAGE} AND is_from_me = 1 THEN 1 END),
+            COUNT(CASE WHEN {IS_MESSAGE} AND is_from_me = 0 THEN 1 END),
             COUNT(CASE WHEN {IS_REACTION} AND is_from_me = 1 THEN 1 END),
             COUNT(CASE WHEN {IS_REACTION} AND is_from_me = 0 THEN 1 END)
         FROM message
@@ -222,7 +225,8 @@ def get_totals(cur, start, end):
 def format_change(current, previous):
     """Percentage change, or the plain difference when there was nothing before."""
     if previous:
-        return f"{100 * (current - previous) / previous:+.0f}%"
+        percent = round(100 * (current - previous) / previous)
+        return f"{percent:+d}%" if percent else "0%"
     return f"{current:+,}" if current else "0"
 
 
@@ -236,7 +240,7 @@ def get_groups(cur, year, contacts, limit=10):
         FROM message m
         JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
         JOIN chat c ON cmj.chat_id = c.ROWID
-        WHERE {date_filter(year)} AND m.associated_message_type = 0 AND c.style = {GROUP_CHAT}
+        WHERE {date_filter(year)} AND {IS_MESSAGE} AND c.style = {GROUP_CHAT}
         ORDER BY c.ROWID
     """)
     messages, names, chats = defaultdict(set), {}, defaultdict(set)
@@ -349,7 +353,7 @@ def get_top_emoji(cur, year, limit=10):
     """
     cur.execute(f"""
         SELECT text, attributedBody FROM message
-        WHERE {date_filter(year)} AND associated_message_type = 0 AND is_from_me = 1
+        WHERE {date_filter(year)} AND {IS_MESSAGE} AND is_from_me = 1
     """)
     counts, shown, skipped = Counter(), {}, 0
     for text, body in cur:
@@ -364,13 +368,20 @@ def get_top_emoji(cur, year, limit=10):
     return [(shown[key], cnt) for key, cnt in counts.most_common(limit)], skipped
 
 
+def csv_label(label):
+    """Stop spreadsheets from running a group or contact name as a formula."""
+    # Labels that start with a phone number are fine without function or command characters
+    is_phone = re.fullmatch(r"\+\d+[\w ,.+@-]*", label)
+    return f"'{label}" if label.startswith(("=", "+", "-", "@", "\t", "\r")) and not is_phone else label
+
+
 def write_csv(csv_rows, year, filename=None):
     """Write collected stats to a CSV file."""
     filename = filename or f"imessage-wrapped-{year}.csv"
     with open(filename, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["Section", "Label", "Value"])
-        writer.writerows(csv_rows)
+        writer.writerows((section, csv_label(label), value) for section, label, value in csv_rows)
     print(f"\n📄 CSV saved to {filename}")
 
 
@@ -384,7 +395,7 @@ def get_hourly_sent(cur, year):
     cur.execute(f"""
         SELECT CAST(strftime('%H', {LOCAL_TIME}) AS INTEGER) as hour, COUNT(*)
         FROM message
-        WHERE {date_filter(year)} AND associated_message_type = 0 AND is_from_me = 1
+        WHERE {date_filter(year)} AND {IS_MESSAGE} AND is_from_me = 1
         GROUP BY hour
     """)
     counts = dict(cur.fetchall())
@@ -605,7 +616,7 @@ def main(argv=None):
             strftime('%m', {LOCAL_TIME}) as month,
             COUNT(*) as cnt
         FROM message
-        WHERE {date_filter(year)} AND associated_message_type = 0
+        WHERE {date_filter(year)} AND {IS_MESSAGE}
         GROUP BY month
         ORDER BY month
     """)
@@ -703,7 +714,7 @@ def main(argv=None):
     cur.execute(f"""
         SELECT COALESCE(NULLIF(service, ''), 'Unknown') as bubble, COUNT(*) as cnt
         FROM message
-        WHERE {date_filter(year)} AND associated_message_type = 0
+        WHERE {date_filter(year)} AND {IS_MESSAGE}
         GROUP BY bubble
         ORDER BY cnt DESC
     """)
@@ -777,7 +788,8 @@ def main(argv=None):
         ]
         if sent:
             stats.append(("Busiest hour", format_hour(peak)))
-        svg = build_card_svg(year, headline, stats, reaction_style)
+        top_given = Counter(dict(reaction_style)) + Counter(dict(customs))
+        svg = build_card_svg(year, headline, stats, top_given.most_common(3))
         write_card(svg, year, card_filename)
 
     db.close()

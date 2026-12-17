@@ -84,6 +84,13 @@ class BaselineTest(ReportTest):
         self.two_way_streak(self.messages.chat(ANN))
         self.assertEqual(self.section("Streaks (days)")[ANN], "10")
 
+    def test_missed_day_ends_a_streak(self):
+        chat = self.messages.chat(ANN)
+        for day in (1, 2, 3, 5, 6):
+            self.messages.message(chat, datetime(2025, 5, day, 9), sent=True)
+            self.messages.message(chat, datetime(2025, 5, day, 10))
+        self.assertEqual(self.section("Streak Dates"), {ANN: "2025-05-01 to 2025-05-03"})
+
     def test_one_way_messages_are_not_a_streak(self):
         chat = self.messages.chat(SHORT_CODE)
         for i in range(30):
@@ -178,7 +185,41 @@ class AccuracyTest(ReportTest):
         self.send(chat, 1, sent=True, kind=3006, emoji="🫡")
         self.assertEqual(self.section("Reactions")["Given"], "1")
         self.assertEqual(self.section("Custom Reactions"), {})
+        self.assertEqual(self.section("Reaction Style"), {"👍": "1"})
         self.assertEqual(self.section("Top Reactions"), {"👍": "1"})
+
+    def test_card_ranks_custom_reactions(self):
+        chat = self.messages.chat(ANN)
+        self.send(chat, 1)
+        self.send(chat, 2, sent=True, kind=2000)
+        self.send(chat, 3, sent=True, kind=2006, emoji="🫡")
+        card = self.dir / "card.svg"
+        self.run_report("2025", "--card", str(card))
+        svg = card.read_text(encoding="utf-8")
+        self.assertIn("🫡", svg)
+        self.assertLess(svg.index("🫡"), svg.index("❤️"))
+
+    def test_group_events_are_not_messages(self):
+        chat = self.messages.chat(ANN, BOB, name="Team")
+        self.send(chat, 2)
+        self.send(chat, 3, item_type=2)
+        self.assertEqual(self.section("Messages")["Total"], "2")
+        self.assertEqual(self.section("Bubbles")["iMessage"], "2")
+        self.assertEqual(self.section("Top Groups"), {"Team": "2"})
+
+    def test_group_name_cannot_be_a_spreadsheet_formula(self):
+        self.send(self.messages.chat(ANN, BOB, name='=HYPERLINK("http://x")'), 1)
+        self.assertEqual(self.section("Top Groups"), {'\'=HYPERLINK("http://x")': "1"})
+
+    def test_names_from_every_contacts_source(self):
+        self.contacts(("Ann", "Example", [ANN], []))
+        source = self.dir / "Sources" / "ABC"
+        source.mkdir(parents=True)
+        build_contacts(source / "AddressBook-v22.abcddb",
+                       [("Bob", "Sample", [BOB], []), ("Other", "Name", [ANN], [])])
+        self.send(self.messages.chat(ANN), 2)
+        self.send(self.messages.chat(BOB), 1)
+        self.assertEqual(self.section("Top Contacts"), {"Ann Example": "2", "Bob Sample": "1"})
 
     def test_bubbles_account_for_every_message(self):
         chat = self.messages.chat(ANN)
@@ -221,6 +262,10 @@ class YearOverYearTest(ReportTest):
         self.assertEqual(change["Sent"], "+1")
         self.assertEqual(change["Reactions given"], "0")
         self.assertNotIn("partial", self.run_report())
+
+    def test_change_format(self):
+        for current, previous, expected in [(80, 100, "-20%"), (999, 1000, "0%"), (0, 0, "0"), (5, 0, "+5")]:
+            self.assertEqual(self.script.format_change(current, previous), expected)
 
     def test_no_previous_year_leaves_section_out(self):
         self.send(3, datetime(2025, 1, 5, 9))
@@ -303,6 +348,18 @@ class ConversationTest(ReportTest):
         self.talk((day, False), (day + timedelta(minutes=5), False),
                   (day + timedelta(minutes=20), False), (day + timedelta(minutes=23), True))
         self.assertEqual(self.replies()["Overall - You"], "3 min")
+
+    def test_gap_ignores_daylight_saving_change(self):
+        self.talk((datetime(2025, 3, 8, 21), False), (datetime(2025, 3, 9, 5), True))
+        self.assertEqual(self.replies()["Overall - You"], "7 hr 0 min")
+        self.assertEqual(self.starts()["Overall - You"], "0")
+
+    def test_reply_time_is_a_median(self):
+        day = datetime(2025, 5, 1, 9)
+        for i, minutes in enumerate((1, 2, 60)):
+            start = day + timedelta(days=i)
+            self.talk((start, False), (start + timedelta(minutes=minutes), True))
+        self.assertEqual(self.replies()["Overall - You"], "2 min")
 
     def test_eight_hour_boundary(self):
         day = datetime(2025, 5, 1, 9)
