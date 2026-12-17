@@ -105,7 +105,7 @@ That leaves out most people who would enjoy the card.
 - KTD2. **Show the page in a `WKWebView` with a non-persistent data store.** Load the local file, allow only that file, and refuse any other navigation. The page's own security policy already blocks network requests.
 - KTD3. **Add one machine-readable option, `--check`, to the script.** It prints JSON with the state of the Messages and Contacts folders and the years that have messages. With a year, it also says whether that year has a streak. The app uses existing options for everything else, so it never parses the terminal report.
 - KTD4. **Detect access by trying to read, never by asking macOS.** There is no public API for checking Full Disk Access. The bundled Python does the check, because it is the process that needs the access.
-- KTD5. **Write setup instructions for macOS 27.3 and for earlier versions.** On 27.3, people can choose single folders, the app may not appear in the list by itself, and the old `Privacy_AllFiles` link opens only the top of Privacy & Security. The instructions must therefore work without that link.
+- KTD5. **Ask for each folder with a file picker, and keep Full Disk Access as the fallback.** U1 showed on macOS 27.3 that choosing `~/Library/Messages` and `~/Library/Application Support/AddressBook` in an `NSOpenPanel` lets the app and its bundled Python read both, lasts after the app is reopened, and needs no System Settings. The standard Contacts prompt doesn't open that folder, so the app doesn't use it. Full Disk Access instructions stay as a fallback, written without the `Privacy_AllFiles` link, which no longer works on 27.3.
 - KTD6. **Sign every Mach-O file in the bundle individually, from the inside out, with the hardened runtime.** Do not use `codesign --deep`. Add an entitlement only if U1 shows that one is needed.
 - KTD7. **Build releases with a local script, not CI.** The signing key stays on the owner's Mac, and the project has no CI today.
 
@@ -114,7 +114,7 @@ That leaves out most people who would enjoy the card.
 ```mermaid
 flowchart TB
   A[App opens] --> B[Bundled Python runs the script with --check]
-  B -->|Messages denied| C[Setup screen]
+  B -->|Messages denied or unreadable| C[Setup screen]
   C -->|Check Again or app reactivates| B
   B -->|Messages missing, or no years| D[Empty screen]
   B -->|Messages OK, with years| E[Year picker]
@@ -161,7 +161,7 @@ flowchart TB
 - [Apple forum: Swift parent and Python child](https://developer.apple.com/forums/thread/805245) and [Apple forum: responsible code](https://developer.apple.com/forums/thread/760291)
 - [Michael Tsai on Full Disk Access in 27.3](https://mjtsai.com/blog/2026/11/17/full-disk-access-in-macos-27-3/)
 - [python-build-standalone distributions](https://gregoryszorc.com/docs/python-build-standalone/main/distributions.html)
-- One [third-party post](https://dev.to/itsproali/macos-273-the-permission-change-you-wont-see-on-your-own-mac-6bf) says apps can ask for a single private folder such as Messages. No Apple source confirms it. Check the 27.3 release notes during U1, because it would simplify setup.
+- One [third-party post](https://dev.to/itsproali/macos-273-the-permission-change-you-wont-see-on-your-own-mac-6bf) says apps can ask for a single private folder such as Messages. Apple's 27.3 release notes don't mention it, but U1's tests showed that a file picker grants access to each folder. See `docs/mac-access-findings.md`.
 
 ---
 
@@ -205,6 +205,7 @@ mac/
 - **Execution note:** This is a runtime proof. Delete the test window once the findings are recorded.
 - **Test expectation:** none -- the result is the recorded findings from real Macs.
 - **Verification:** The findings file answers every assumption above. If the child process can't get access, revise KTD1 before continuing. If denied and missing look the same, ask the owner to reword AE3.
+- **Status (2026-12-17):** Access is proven on macOS 27.3 with an Apple Development signature: the bundled Python gets the app's access, denied and missing can be told apart, no reopen is needed, and the signature survives a run. Notarization, the new-account test and macOS 14 are still to do, and wait for a Developer ID Application certificate. Results are in `docs/mac-access-findings.md`.
 
 ### U2. Add `--check` to the script
 
@@ -212,7 +213,7 @@ mac/
 - **Requirements:** R1, R6, R7, R8; KTD3
 - **Dependencies:** None
 - **Files:** `imessage-wrapped.py`, `tests/test_imessage_wrapped.py`, `README.md`
-- **Approach:** Report Messages as `ok`, `denied` or `missing`, and Contacts as `ok`, `denied` or `missing`. Don't use `exists()`, because Python 3.14 returns false when access is denied. Look up the path directly: not found means `missing`, and a permission error means `denied`. Then run a real query, because SQLite can open a file it isn't allowed to read. List years from the same filtered messages the report counts. Print no names, numbers or message text.
+- **Approach:** Report Messages and Contacts each as `ok`, `denied`, `missing` or `unreadable` (a file that's there but isn't a database). Contacts is `ok` when any source can be read, unless one is denied. Don't use `exists()`, because Python 3.14 returns false when access is denied. Look up the path directly: not found means `missing`, and a permission error means `denied`. Then run a real query, because SQLite can open a file it isn't allowed to read. List years from the same filtered messages the report counts. Print no names, numbers or message text.
 - **Patterns to follow:** `pop_flag`, `hide_self_chats`, `get_direct_messages` and `get_streaks` in `imessage-wrapped.py`. Don't copy the access checks in `get_db` and `load_contacts`.
 - **Test scenarios:**
   - A database with 2024 and 2025 messages returns both years, and `ok` for both folders.
@@ -255,13 +256,14 @@ mac/
 - **Requirements:** R7, R8; F1; KTD4, KTD5
 - **Dependencies:** U1, U3, U5
 - **Files:** `mac/App/SetupView.swift`, `mac/App/ReportView.swift`, `mac/App/AccessCheck.swift`, `mac/Tests/AccessCheckTests.swift`
-- **Approach:** Use the steps recorded in U1 for each macOS version. Name the folders `~/Library/Messages` and `~/Library/Application Support/AddressBook`, with a button that copies each path. Check again when the app becomes active.
+- **Approach:** Show one button for each folder, `~/Library/Messages` and `~/Library/Application Support/AddressBook`, each opening an `NSOpenPanel` already in that folder, with a short note on why the app needs it. If the person chooses a different folder, say so and ask again. Offer Full Disk Access steps as a fallback, using what U1 records for macOS 14. Check again when the app becomes active.
 - **Test scenarios:**
   - `denied` for Messages shows the setup screen.
   - Covers AE3. `missing` for Messages, or `ok` with no years, shows the empty screen with no request for access.
   - Covers AE1. `denied` for Contacts shows the report with the notice.
   - `missing` for Contacts shows the report with no request for access.
-  - Access granted while the app is open leads to the report, or to the reopen message if U1 found that reopening is needed.
+  - Choosing both folders leads to the report without reopening the app.
+  - Choosing the wrong folder keeps the setup screen and says which folder is needed.
 - **Verification:** Someone who hasn't seen the app gets to a report on a new user account using only the on-screen steps.
 
 ### U5. Build the report window

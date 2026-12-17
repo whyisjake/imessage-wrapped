@@ -648,6 +648,40 @@ class CheckTest(ReportTest):
         self.assertEqual(self.check()["messages"], "ok")
         self.assertEqual(self.check()["years"], [])
 
+    def test_file_that_isnt_a_database_is_unreadable(self):
+        self.script.DB_PATH.write_bytes(b"not a database" * 100)
+        self.assertEqual(self.check("2025"), {
+            "messages": "unreadable", "contacts": "missing", "years": [], "streak": False})
+
+    def test_folder_in_place_of_a_database_is_unreadable(self):
+        self.script.DB_PATH.unlink()
+        self.script.DB_PATH.mkdir()
+        self.assertEqual(self.check()["messages"], "unreadable")
+
+    def test_broken_contacts_source_doesnt_hide_good_contacts(self):
+        self.contacts(("Ann", "Example", [ANN], []))
+        source = self.folders["AddressBook"] / "Sources" / "ABC"
+        source.mkdir(parents=True)
+        (source / "AddressBook-v22.abcddb").write_bytes(b"not a database" * 100)
+        self.assertEqual(self.check()["contacts"], "ok")
+
+    def test_streak_uses_every_readable_contacts_source(self):
+        email = "ann@example.com"
+        self.contacts(("Ann", "Example", [ANN], [email]))
+        source = self.folders["AddressBook"] / "Sources" / "ABC"
+        source.mkdir(parents=True)
+        build_contacts(source / "AddressBook-v22.abcddb", [])
+        source.chmod(0)
+        self.addCleanup(source.chmod, 0o700)
+        # One day by phone and one by email: a streak only once both are Ann
+        for day, handle in ((1, ANN), (2, email)):
+            chat = self.messages.chat(handle)
+            self.messages.message(chat, datetime(2025, 5, day, 9), sent=True)
+            self.messages.message(chat, datetime(2025, 5, day, 10))
+        result = self.check("2025")
+        self.assertEqual(result["contacts"], "denied")
+        self.assertIs(result["streak"], True)
+
     def test_year_with_only_messages_to_yourself_is_left_out(self):
         self.add_years()
         self.messages.message(self.messages.chat(BOB), datetime(2023, 5, 1, 9), to=BOB)

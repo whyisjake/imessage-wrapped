@@ -188,9 +188,8 @@ def load_contacts():
     names = {}
     sources = glob.glob(str(CONTACTS_DB_PATH.parent / "Sources" / "*" / CONTACTS_DB_PATH.name))
     for path in [str(CONTACTS_DB_PATH), *sorted(sources)]:
-        if not Path(path).exists():
-            continue
         try:
+            # Opening it read-only fails if it's missing or can't be read
             contacts_db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
             for table, column, key in [
                 ("ZABCDPHONENUMBER", "ZFULLNUMBER", phone_key),
@@ -206,7 +205,7 @@ def load_contacts():
                     if name and key(address):
                         names.setdefault(key(address), name)
             contacts_db.close()
-        except sqlite3.DatabaseError:
+        except (OSError, sqlite3.DatabaseError):
             # Contacts are optional, so fall back to phone numbers and emails
             continue
     return names
@@ -1094,8 +1093,9 @@ def write_html(page, year, filename=None):
 
 def database_state(path):
     """
-    Whether a database is "ok", "denied" or "missing". Path.exists() can't tell
-    the last two apart: without access, newer Python versions say it's missing.
+    Whether a database is "ok", "denied", "missing" or "unreadable" (there,
+    but not a database). Path.exists() can't tell denied from missing: without
+    access, newer Python versions say it's missing.
     """
     try:
         with open(path, "rb") as f:
@@ -1109,6 +1109,8 @@ def database_state(path):
         return "missing"
     except (PermissionError, sqlite3.OperationalError):
         return "denied"
+    except (OSError, sqlite3.DatabaseError):
+        return "unreadable"
     return "ok"
 
 
@@ -1123,7 +1125,7 @@ def contacts_state():
     except PermissionError:
         return "denied"
     states = {database_state(path) for path in paths}
-    return next((state for state in ("denied", "ok") if state in states), "missing")
+    return next((s for s in ("denied", "ok", "unreadable") if s in states), "missing")
 
 
 def check_access(year=None):
@@ -1140,8 +1142,8 @@ def check_access(year=None):
         """)
         result["years"] = [row[0] for row in cur.fetchall()]
         if year in result["years"]:
-            contacts = load_contacts() if result["contacts"] == "ok" else {}
-            messages = get_direct_messages(cur, year, contacts)
+            # Same names as the report, which uses every source it can read
+            messages = get_direct_messages(cur, year, load_contacts())
             streak = bool(get_streaks([m for m in messages if m.local.year == year]))
         db.close()
     if year is not None:
