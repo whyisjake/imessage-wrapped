@@ -3,7 +3,7 @@
 iMessage Wrapped — Your year in emoji and reactions
 
 Usage: python3 imessage-wrapped.py [year] [--csv [filename.csv]] [--card [filename.png]]
-       [--streak-name NAME]
+       [--html [filename.html]] [--streak-name NAME]
 Default: Current year - 1
 
 Requires: Full Disk Access for Terminal
@@ -12,7 +12,9 @@ Requires: Full Disk Access for Terminal
 
 import csv
 import glob
+import html
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -561,77 +563,59 @@ def write_card(svg, year, filename=None):
     print(f"\n🖼️  Card saved to {target}")
 
 
-def main(argv=None):
-    args = list(sys.argv[1:] if argv is None else argv)
-    streak_name = pop_streak_name(args)
-    csv_export, csv_filename = pop_flag(args, "--csv")
-    card_export, card_filename = pop_flag(args, "--card")
-    if streak_name and not card_export:
-        sys.exit("❌ --streak-name only changes the card, so use it with --card")
-    year = int(args[0]) if args else datetime.now().year - 1
-
-    print(f"\n🎁 iMessage Wrapped {year}\n")
-    print("=" * 40)
-
-    db = get_db()
-    cur = db.cursor()
-    hide_self_chats(cur)
-
-    csv_rows = []
-    contacts = load_contacts()
-    timeline = get_direct_messages(cur, year, contacts)
-    direct = [m for m in timeline if m.local.year == year]
-
-    # --- Message counts ---
-    totals = get_totals(cur, f"{year}-01-01", f"{year + 1}-01-01")
-    total, sent, received, given, got = totals
-
-    if total == 0:
-        print(f"No messages found for {year}.")
-        print("Try a different year: python3 imessage-wrapped.py 2024")
-        db.close()
-        sys.exit(0)
-
-    print(f"\n📱 Messages")
-    print(f"   Total:    {total:,}")
-    print(f"   Sent:     {sent:,}")
-    print(f"   Received: {received:,}")
-    csv_rows += [
-        ("Messages", "Total", total),
-        ("Messages", "Sent", sent),
-        ("Messages", "Received", received),
-    ]
-
-    # --- Reaction counts ---
-    print(f"\n💬 Reactions")
-    print(f"   Given:    {given:,}")
-    print(f"   Received: {got:,}")
-    csv_rows += [
-        ("Reactions", "Given", given),
-        ("Reactions", "Received", got),
-    ]
-
-    # --- Change from the previous year ---
+def get_change(cur, year, totals):
+    """Change from the previous year, or None if it has no messages."""
     last_year, now = year - 1, datetime.now()
     in_progress = year == now.year
     end = f"{last_year}-{now:%m-%d %H:%M:%S}" if in_progress else f"{year}-01-01"
     previous = get_totals(cur, f"{last_year}-01-01", end)
-    if previous[0]:
-        cur.execute(f"SELECT MIN({LOCAL_TIME}) FROM counted_message WHERE {date_filter(last_year)}")
-        first = datetime.fromisoformat(cur.fetchone()[0])
-        notes = ["same dates"] if in_progress else []
-        if first.month > 1:
-            notes.append(f"partial: {last_year} messages start {first:%b %d}")
-        print(f"\n📊 Compared with {last_year}" + (f" ({', '.join(notes)})" if notes else ""))
-        for label, current, before in zip(
-                ["Total", "Sent", "Received", "Reactions given"], totals, previous):
-            change = format_change(current, before)
-            print(f"   {label + ':':<17}{change}")
-            csv_rows.append((f"Change from {last_year}", label, change))
+    if not previous[0]:
+        return None
+    cur.execute(f"SELECT MIN({LOCAL_TIME}) FROM counted_message WHERE {date_filter(last_year)}")
+    first = datetime.fromisoformat(cur.fetchone()[0])
+    notes = ["same dates"] if in_progress else []
+    if first.month > 1:
+        notes.append(f"partial: {last_year} messages start {first:%b %d}")
+    labels = ["Total", "Sent", "Received", "Reactions given"]
+    return {
+        "year": last_year,
+        "notes": f" ({', '.join(notes)})" if notes else "",
+        "changes": [(label, format_change(current, before))
+                    for label, current, before in zip(labels, totals, previous)],
+    }
 
-    # --- Your tapback style (given) ---
-    print(f"\n🏆 Your Reaction Style")
-    cur.execute(f"""
+
+def describe_conversations(people, direct):
+    """Starts and median reply times, overall and for the five most-texted people."""
+    if not people:
+        return []
+    closest = [name for name, _ in Counter(m.person for m in direct).most_common() if name in people]
+    rows = [("Overall", combine_conversations(people.values()))]
+    rows += [(name, people[name]) for name in closest[:5]]
+    sides = [("You", True), ("Them", False)]
+    return [{
+        "name": name,
+        "starts": {side: person.starts[sent] for side, sent in sides},
+        "replies": {side: format_duration(median(person.replies[sent]))
+                    for side, sent in sides if person.replies[sent]},
+    } for name, person in rows]
+
+
+def collect_stats(cur, year):
+    """Every stat for the year, or None if there are no messages. Includes contact names."""
+    totals = get_totals(cur, f"{year}-01-01", f"{year + 1}-01-01")
+    total, sent, received, given, got = totals
+    if total == 0:
+        return None
+
+    contacts = load_contacts()
+    timeline = get_direct_messages(cur, year, contacts)
+    direct = [m for m in timeline if m.local.year == year]
+
+    def count(sql):
+        return cur.execute(sql).fetchall()
+
+    reaction_style = count(f"""
         SELECT associated_message_type, COUNT(*) as cnt
         FROM counted_message
         WHERE {date_filter(year)}
@@ -640,16 +624,7 @@ def main(argv=None):
         GROUP BY associated_message_type
         ORDER BY cnt DESC
     """)
-    reaction_style = [(TAPBACKS.get(code, "?"), cnt) for code, cnt in cur.fetchall()]
-    if reaction_style:
-        for emoji, cnt in reaction_style:
-            print(f"   {emoji}  {cnt:,}")
-            csv_rows.append(("Reaction Style", emoji, cnt))
-    else:
-        print("   (no reactions given)")
-
-    # --- Custom emoji reactions (given) ---
-    cur.execute(f"""
+    custom_reactions = count(f"""
         SELECT associated_message_emoji, COUNT(*) as cnt
         FROM counted_message
         WHERE {date_filter(year)}
@@ -659,91 +634,13 @@ def main(argv=None):
         ORDER BY cnt DESC
         LIMIT 10
     """)
-    customs = cur.fetchall()
-    if customs:
-        print(f"\n🎯 Your Custom Reactions")
-        for emoji, cnt in customs:
-            print(f"   {emoji}  {cnt}")
-            csv_rows.append(("Custom Reactions", emoji, cnt))
-
-    # --- Monthly volume ---
-    print(f"\n📈 Messages by Month")
-    cur.execute(f"""
-        SELECT
-            strftime('%m', {LOCAL_TIME}) as month,
-            COUNT(*) as cnt
+    by_month = dict(count(f"""
+        SELECT CAST(strftime('%m', {LOCAL_TIME}) AS INTEGER) as month, COUNT(*)
         FROM counted_message
         WHERE {date_filter(year)} AND {IS_MESSAGE}
         GROUP BY month
-        ORDER BY month
-    """)
-    data = {row[0]: row[1] for row in cur.fetchall()}
-    max_cnt = max(data.values()) if data else 1
-
-    for i, name in enumerate(MONTHS, 1):
-        cnt = data.get(f"{i:02d}", 0)
-        bar = "█" * int(20 * cnt / max_cnt) if cnt else ""
-        print(f"   {name}  {bar} {cnt:,}")
-        csv_rows.append(("Messages by Month", name, cnt))
-
-    # --- Time of day (sent) ---
-    hourly = get_hourly_sent(cur, year)
-    if sent:
-        peak = hourly.index(max(hourly))
-        spark = "".join("▁▂▃▄▅▆▇█"[round(7 * cnt / hourly[peak])] for cnt in hourly)
-        print(f"\n⏰ When You Text")
-        print(f"   {texting_style(hourly)}")
-        csv_rows.append(("Texting Style", "Style", texting_style(hourly)))
-        print(f"   Busiest hour: {format_hour(peak)}  ({hourly[peak]:,} sent)")
-        print(f"   {spark}")
-        print(f"   12a   6a    12p   6p")
-        for hour, cnt in enumerate(hourly):
-            csv_rows.append(("Sent by Hour", format_hour(hour), cnt))
-
-    # --- Streaks ---
-    streaks = get_streaks(direct)
-    if streaks:
-        print(f"\n🔥 Longest Streaks (days in a row you both texted)")
-        for name, length, first, last in streaks:
-            print(f"   {name}  {length} days  ({first:%b %d} – {last:%b %d})")
-            csv_rows.append(("Streaks (days)", name, length))
-            csv_rows.append(("Streak Dates", name, f"{first} to {last}"))
-
-    # --- Conversations ---
-    people = get_conversations(timeline, year)
-    if people:
-        closest = [name for name, _ in Counter(m.person for m in direct).most_common() if name in people]
-        rows = [("Overall", combine_conversations(people.values()))]
-        rows += [(name, people[name]) for name in closest[:5]]
-        print(f"\n👋 Who Texts First (first message after 8+ quiet hours)")
-        for name, person in rows:
-            print(f"   {name}:  you {person.starts[True]:,}, them {person.starts[False]:,}")
-            for side, sent_by_me in (("You", True), ("Them", False)):
-                csv_rows.append(("Conversations Started (after 8 quiet hours)",
-                                 f"{name} - {side}", person.starts[sent_by_me]))
-        print(f"\n⚡ Median Reply Time (replies within 8 hours)")
-        for name, person in rows:
-            times = {side: format_duration(median(person.replies[sent_by_me]))
-                     for side, sent_by_me in (("You", True), ("Them", False))
-                     if person.replies[sent_by_me]}
-            print(f"   {name}:  you {times.get('You', '—')}, them {times.get('Them', '—')}")
-            for side, duration in times.items():
-                csv_rows.append(("Median Reply Time (within 8 hours)", f"{name} - {side}", duration))
-
-    # --- Emoji in sent messages ---
-    top_emoji, skipped = get_top_emoji(cur, year)
-    if top_emoji or skipped:
-        print(f"\n😀 Your Most-Used Emoji (in messages)")
-        for emoji, cnt in top_emoji:
-            print(f"   {emoji}  {cnt:,}")
-            csv_rows.append(("Top Emoji", emoji, cnt))
-        if skipped:
-            print(f"   ({skipped:,} message{'s' if skipped != 1 else ''} couldn't be read)")
-            csv_rows.append(("Emoji Messages Skipped", "Count", skipped))
-
-    # --- Top reactions overall ---
-    print(f"\n🌟 Top Reactions (All)")
-    cur.execute(f"""
+    """))
+    top_reactions = count(f"""
         SELECT
             COALESCE(associated_message_emoji,
                 CASE associated_message_type
@@ -763,95 +660,472 @@ def main(argv=None):
         ORDER BY cnt DESC
         LIMIT 10
     """)
-    for emoji, cnt in cur.fetchall():
-        print(f"   {emoji}  {cnt:,}")
-        csv_rows.append(("Top Reactions", emoji, cnt))
-
-    # --- Blue vs Green Bubbles ---
-    cur.execute(f"""
+    bubbles = dict(count(f"""
         SELECT COALESCE(NULLIF(service, ''), 'Unknown') as bubble, COUNT(*) as cnt
         FROM counted_message
         WHERE {date_filter(year)} AND {IS_MESSAGE}
         GROUP BY bubble
         ORDER BY cnt DESC
-    """)
-    bubbles = {"iMessage": 0, "SMS": 0, **dict(cur.fetchall())}
+    """))
+    top_emoji, emoji_skipped = get_top_emoji(cur, year)
+    contacts_by_month = [
+        (name, Counter(m.person for m in direct if m.local.month == i).most_common(10))
+        for i, name in enumerate(MONTHS, 1)]
+
+    return {
+        "year": year,
+        "total": total,
+        "sent": sent,
+        "received": received,
+        "reactions_given": given,
+        "reactions_received": got,
+        "change": get_change(cur, year, totals),
+        "reaction_style": [(TAPBACKS[code], cnt) for code, cnt in reaction_style],
+        "custom_reactions": custom_reactions,
+        "months": [(name, by_month.get(i, 0)) for i, name in enumerate(MONTHS, 1)],
+        "hourly": get_hourly_sent(cur, year),
+        "streaks": get_streaks(direct),
+        "conversations": describe_conversations(get_conversations(timeline, year), direct),
+        "top_emoji": top_emoji,
+        "emoji_skipped": emoji_skipped,
+        "top_reactions": top_reactions,
+        "bubbles": list({"iMessage": 0, "SMS": 0, **bubbles}.items()),
+        "green_contacts": Counter(
+            m.person for m in direct if m.service in GREEN_SERVICES).most_common(10),
+        "groups": get_groups(cur, year, contacts),
+        "top_contacts": Counter(m.person for m in direct).most_common(10),
+        "contacts_by_month": [(name, top) for name, top in contacts_by_month if top],
+    }
+
+
+def busiest_hour(hourly):
+    return hourly.index(max(hourly))
+
+
+def print_report(stats):
+    """Print every stat to the terminal."""
+    def ranking(rows, indent="   "):
+        for name, cnt in rows:
+            print(f"{indent}{name}  {cnt:,}")
+
+    print(f"\n📱 Messages")
+    print(f"   Total:    {stats['total']:,}")
+    print(f"   Sent:     {stats['sent']:,}")
+    print(f"   Received: {stats['received']:,}")
+
+    print(f"\n💬 Reactions")
+    print(f"   Given:    {stats['reactions_given']:,}")
+    print(f"   Received: {stats['reactions_received']:,}")
+
+    change = stats["change"]
+    if change:
+        print(f"\n📊 Compared with {change['year']}{change['notes']}")
+        for label, value in change["changes"]:
+            print(f"   {label + ':':<17}{value}")
+
+    print(f"\n🏆 Your Reaction Style")
+    ranking(stats["reaction_style"])
+    if not stats["reaction_style"]:
+        print("   (no reactions given)")
+
+    if stats["custom_reactions"]:
+        print(f"\n🎯 Your Custom Reactions")
+        ranking(stats["custom_reactions"])
+
+    print(f"\n📈 Messages by Month")
+    most = max(cnt for _, cnt in stats["months"])
+    for name, cnt in stats["months"]:
+        bar = "█" * int(20 * cnt / most)
+        print(f"   {name}  {bar} {cnt:,}")
+
+    if stats["sent"]:
+        hourly = stats["hourly"]
+        peak = busiest_hour(hourly)
+        print(f"\n⏰ When You Text")
+        print(f"   {texting_style(hourly)}")
+        print(f"   Busiest hour: {format_hour(peak)}  ({hourly[peak]:,} sent)")
+        print("   " + "".join("▁▂▃▄▅▆▇█"[round(7 * cnt / hourly[peak])] for cnt in hourly))
+        print(f"   12a   6a    12p   6p")
+
+    if stats["streaks"]:
+        print(f"\n🔥 Longest Streaks (days in a row you both texted)")
+        for name, length, first, last in stats["streaks"]:
+            print(f"   {name}  {length} days  ({first:%b %d} – {last:%b %d})")
+
+    if stats["conversations"]:
+        print(f"\n👋 Who Texts First (first message after 8+ quiet hours)")
+        for row in stats["conversations"]:
+            print(f"   {row['name']}:  you {row['starts']['You']:,}, them {row['starts']['Them']:,}")
+        print(f"\n⚡ Median Reply Time (replies within 8 hours)")
+        for row in stats["conversations"]:
+            replies = row["replies"]
+            print(f"   {row['name']}:  you {replies.get('You', '—')}, them {replies.get('Them', '—')}")
+
+    if stats["top_emoji"] or stats["emoji_skipped"]:
+        print(f"\n😀 Your Most-Used Emoji (in messages)")
+        ranking(stats["top_emoji"])
+        if stats["emoji_skipped"]:
+            print(f"   ({describe_skipped(stats['emoji_skipped'])})")
+
+    print(f"\n🌟 Top Reactions (All)")
+    ranking(stats["top_reactions"])
+
     labels = {
         "iMessage": "🔵 iMessage (blue):",
         "SMS": "🟢 SMS (green):",
         "RCS": "🟢 RCS (green):",
     }
     print(f"\n🔵🟢 Blue vs Green Bubbles")
-    for service, cnt in bubbles.items():
-        print(f"   {labels.get(service, f'⚪ {service}:'):<21} {cnt:,}  ({100 * cnt / total:.1f}%)")
-        csv_rows.append(("Bubbles", service, cnt))
+    for service, cnt in stats["bubbles"]:
+        label = labels.get(service, f"⚪ {service}:")
+        print(f"   {label:<21} {cnt:,}  ({100 * cnt / stats['total']:.1f}%)")
 
-    # --- Top green bubble contacts ---
-    green_contacts = Counter(m.person for m in direct if m.service in GREEN_SERVICES).most_common(10)
-    if green_contacts:
+    if stats["green_contacts"]:
         print(f"\n📲 Top Green Bubble Contacts (consider Signal! 😎)")
-        for name, cnt in green_contacts:
-            print(f"   {name}  {cnt:,}")
-            csv_rows.append(("Top Green Bubble Contacts", name, cnt))
+        ranking(stats["green_contacts"])
 
-    # --- Busiest groups ---
-    groups = get_groups(cur, year, contacts)
-    if groups:
+    if stats["groups"]:
         print(f"\n👨‍👩‍👧 Top 10 Busiest Groups")
-        for name, cnt in groups:
-            print(f"   {name}  {cnt:,}")
-            csv_rows.append(("Top Groups", name, cnt))
+        ranking(stats["groups"])
 
-    # --- Top 10 most texted contacts (yearly) ---
     print(f"\n👥 Top 10 Most Texted (one-on-one)")
-    top_contacts = Counter(m.person for m in direct).most_common(10)
-    for name, cnt in top_contacts:
-        print(f"   {name}  {cnt:,}")
-        csv_rows.append(("Top Contacts", name, cnt))
-    if not top_contacts:
+    ranking(stats["top_contacts"])
+    if not stats["top_contacts"]:
         print("   (no one-on-one messages)")
 
-    # --- Top 10 most texted by month ---
-    if direct:
+    if stats["contacts_by_month"]:
         print(f"\n📅 Top 10 Most Texted by Month (one-on-one)")
-    for i, month_name in enumerate(MONTHS, 1):
-        month_contacts = Counter(m.person for m in direct if m.local.month == i).most_common(10)
-        if month_contacts:
-            print(f"\n   {month_name}:")
-        for name, cnt in month_contacts:
-            print(f"      {name}  {cnt:,}")
-            csv_rows.append(("Top Contacts by Month", f"{month_name} - {name}", cnt))
+    for month, top in stats["contacts_by_month"]:
+        print(f"\n   {month}:")
+        ranking(top, indent="      ")
 
     print("\n" + "=" * 40)
     print(f"📊 Data from ~/Library/Messages/chat.db")
     print(f"🕐 Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
 
-    if csv_export:
-        write_csv(csv_rows, year, csv_filename)
 
-    if card_export:
-        busiest_month = max(range(12), key=lambda i: data.get(f"{i + 1:02d}", 0))
-        if streaks:
-            headline = (streaks[0][1], f"days in a row texting {streak_name or 'the same person'}")
-            stats = [("Messages", f"{total:,}")]
-        else:
-            if streak_name:
-                print(f"\n⚠️  There's no streak in {year}, so --streak-name wasn't used.")
-            headline = (f"{total:,}", "messages sent and received")
-            stats = []
-        stats += [
-            ("Sent", f"{sent:,}"),
-            ("Received", f"{received:,}"),
-            ("Reactions given", f"{given:,}"),
-            ("Busiest month", MONTHS[busiest_month]),
-        ]
-        if sent:
-            stats.append(("Busiest hour", format_hour(peak)))
-        top_given = Counter(dict(reaction_style)) + Counter(dict(customs))
-        svg = build_card_svg(year, headline, stats, top_given.most_common(3))
-        write_card(svg, year, card_filename)
+def describe_skipped(count):
+    return f"{count:,} message{'s' if count != 1 else ''} couldn't be read"
 
+
+def build_csv_rows(stats):
+    """Every stat as (section, label, value)."""
+    rows = [
+        ("Messages", "Total", stats["total"]),
+        ("Messages", "Sent", stats["sent"]),
+        ("Messages", "Received", stats["received"]),
+        ("Reactions", "Given", stats["reactions_given"]),
+        ("Reactions", "Received", stats["reactions_received"]),
+    ]
+
+    def add(section, pairs):
+        rows.extend((section, label, value) for label, value in pairs)
+
+    if stats["change"]:
+        add(f"Change from {stats['change']['year']}", stats["change"]["changes"])
+    add("Reaction Style", stats["reaction_style"])
+    add("Custom Reactions", stats["custom_reactions"])
+    add("Messages by Month", stats["months"])
+    if stats["sent"]:
+        add("Texting Style", [("Style", texting_style(stats["hourly"]))])
+        add("Sent by Hour", [(format_hour(hour), cnt) for hour, cnt in enumerate(stats["hourly"])])
+    for name, length, first, last in stats["streaks"]:
+        add("Streaks (days)", [(name, length)])
+        add("Streak Dates", [(name, f"{first} to {last}")])
+    for section, key in [("Conversations Started (after 8 quiet hours)", "starts"),
+                         ("Median Reply Time (within 8 hours)", "replies")]:
+        for row in stats["conversations"]:
+            add(section, [(f"{row['name']} - {side}", value) for side, value in row[key].items()])
+    add("Top Emoji", stats["top_emoji"])
+    if stats["emoji_skipped"]:
+        add("Emoji Messages Skipped", [("Count", stats["emoji_skipped"])])
+    add("Top Reactions", stats["top_reactions"])
+    add("Bubbles", stats["bubbles"])
+    add("Top Green Bubble Contacts", stats["green_contacts"])
+    add("Top Groups", stats["groups"])
+    add("Top Contacts", stats["top_contacts"])
+    for month, top in stats["contacts_by_month"]:
+        add("Top Contacts by Month", [(f"{month} - {name}", cnt) for name, cnt in top])
+    return rows
+
+
+def build_card(stats, streak_name=None):
+    """The shareable card for these stats, as an SVG."""
+    total = f"{stats['total']:,}"
+    if stats["streaks"]:
+        length = stats["streaks"][0][1]
+        headline = (length, f"days in a row texting {streak_name or 'the same person'}")
+        lines = [("Messages", total)]
+    else:
+        headline = (total, "messages sent and received")
+        lines = []
+    lines += [
+        ("Sent", f"{stats['sent']:,}"),
+        ("Received", f"{stats['received']:,}"),
+        ("Reactions given", f"{stats['reactions_given']:,}"),
+        ("Busiest month", max(stats["months"], key=lambda month: month[1])[0]),
+    ]
+    if stats["sent"]:
+        lines.append(("Busiest hour", format_hour(busiest_hour(stats["hourly"]))))
+    given = Counter(dict(stats["reaction_style"])) + Counter(dict(stats["custom_reactions"]))
+    return build_card_svg(stats["year"], headline, lines, given.most_common(3))
+
+
+# The policy blocks every network request, so the page can't send your data anywhere
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iMessage Wrapped @@YEAR@@</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --muted: #666666;
+  --line: #e7e7e7; --axis: #c2c2c2; --bar: #257de0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --muted: #9c9c9c;
+    --line: #303030; --axis: #474747; --bar: #338ced;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 15px/1.45 system-ui, -apple-system, sans-serif; }
+main { max-width: 1080px; margin: 0 auto; padding: 40px 20px; }
+h1 { margin: 0; font-size: 34px; line-height: 1.2; }
+h2 { margin: 0; font-size: 17px; }
+p { margin: 0; }
+.note { color: var(--muted); }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 24px; }
+.grid > * { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+.wide { grid-column: 1 / -1; }
+.card { padding: 0 !important; border: 0 !important; overflow: hidden; line-height: 0; }
+.card svg { width: 100%; height: auto; }
+.tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px 16px; align-content: center; }
+.tiles div:first-child { grid-column: 1 / -1; }
+.tiles dt { color: var(--muted); }
+.tiles dd { margin: 0; }
+.tiles .value { font-size: 28px; font-weight: 600; line-height: 1.2; }
+.tiles div:first-child .value { font-size: 60px; }
+dl { margin: 0; }
+.rows { margin-top: 16px; display: grid; gap: 10px; }
+.row .text { display: flex; justify-content: space-between; gap: 12px; }
+.row .name { overflow-wrap: anywhere; }
+.row .count, td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bar { height: 8px; margin-top: 3px; min-width: 2px; background: var(--bar); border-radius: 0 4px 4px 0; }
+.columns { display: flex; align-items: flex-end; gap: 2px; height: 190px; margin-top: 16px;
+  border-bottom: 1px solid var(--axis); }
+.column { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end;
+  align-items: center; outline: none; }
+.column i { width: 100%; max-width: 24px; background: var(--bar); border-radius: 4px 4px 0 0; }
+.column:hover i, .column:focus i { filter: brightness(1.2); }
+.column:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+.cap { font-size: 13px; white-space: nowrap; }
+.ticks { display: flex; gap: 2px; color: var(--muted); font-size: 12px; }
+.ticks span { flex: 1; text-align: center; white-space: nowrap; width: 0; }
+.ticks.hours span { text-align: left; overflow: visible; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+th, td { padding: 6px 8px 6px 0; text-align: left; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 400; }
+.num { text-align: right; }
+details { margin-top: 14px; }
+summary { color: var(--muted); cursor: pointer; }
+.months { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 24px; margin-top: 16px; }
+h3 { margin: 0; font-size: 15px; }
+#tip { position: fixed; display: none; pointer-events: none; padding: 6px 10px; border-radius: 6px;
+  background: var(--ink); color: var(--surface); font-size: 13px; }
+footer { margin-top: 24px; color: var(--muted); }
+@media (max-width: 720px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+@media print { .grid > * { break-inside: avoid; } }
+</style>
+</head>
+<body>
+<main>
+<h1>iMessage Wrapped @@YEAR@@</h1>
+<p class="note">This page has contact names in it, so keep it to yourself. Share the card instead.</p>
+<div class="grid">
+@@BODY@@
+</div>
+<footer>Made on this Mac from your Messages history, @@MADE@@.</footer>
+</main>
+<div id="tip" role="status"></div>
+<script>
+const tip = document.getElementById("tip");
+function show(event) {
+  const column = event.target.closest(".column");
+  tip.style.display = column ? "block" : "none";
+  if (!column) return;
+  tip.textContent = column.getAttribute("aria-label");
+  const box = column.lastElementChild.getBoundingClientRect();
+  const left = box.left + box.width / 2 - tip.offsetWidth / 2;
+  tip.style.left = Math.max(4, Math.min(left, innerWidth - tip.offsetWidth - 4)) + "px";
+  tip.style.top = Math.max(4, box.top - tip.offsetHeight - 28) + "px";
+}
+document.addEventListener("pointerover", show);
+document.addEventListener("focusin", show);
+document.addEventListener("focusout", () => { tip.style.display = "none"; });
+document.addEventListener("scroll", () => { tip.style.display = "none"; });
+</script>
+</body>
+</html>
+"""
+
+
+def html_table(header, rows):
+    """A table whose first column is text and the rest are numbers. Escapes every cell."""
+    def line(tag, cells):
+        return "<tr>" + "".join(
+            f'<{tag}{" class=num" if i else ""}>{html.escape(str(cell))}</{tag}>'
+            for i, cell in enumerate(cells)) + "</tr>"
+    body = "".join(line("td", row) for row in rows)
+    return f'<div class="scroll"><table><thead>{line("th", header)}</thead><tbody>{body}</tbody></table></div>'
+
+
+def html_bars(rows):
+    """Horizontal bars. rows is [(name, number, text)]."""
+    most = max(number for _, number, _ in rows) or 1
+    return '<div class="rows">' + "".join(
+        f'<div class="row"><div class="text"><span class="name">{html.escape(name)}</span>'
+        f'<span class="count">{html.escape(text)}</span></div>'
+        f'<div class="bar" style="width:{100 * number / most:.1f}%"></div></div>'
+        for name, number, text in rows) + "</div>"
+
+
+def html_columns(rows, ticks, unit, kind=""):
+    """Vertical bars with the highest labeled, plus a table. rows is [(label, count)]."""
+    most = max(cnt for _, cnt in rows)
+    peak = [cnt for _, cnt in rows].index(most)
+    columns = "".join(
+        f'<div class="column" tabindex="0" role="img" aria-label="{label}: {cnt:,} {unit}">'
+        + (f'<span class="cap">{cnt:,}</span>' if i == peak else "")
+        + f'<i style="height:{85 * cnt / most:.1f}%"></i></div>'
+        for i, (label, cnt) in enumerate(rows))
+    labels = "".join(f"<span>{tick}</span>" for tick in ticks)
+    table = html_table(["", unit.capitalize()], [(label, f"{cnt:,}") for label, cnt in rows])
+    return (f'<div class="columns">{columns}</div><div class="ticks {kind}" aria-hidden="true">{labels}</div>'
+            f"<details><summary>Show as a table</summary>{table}</details>")
+
+
+def build_html(stats, card_svg):
+    """The full report as one HTML page that loads nothing from the internet."""
+    sections = []
+
+    def section(title, content, note="", wide=False):
+        note = f'<p class="note">{html.escape(note)}</p>' if note else ""
+        sections.append(f'<section{" class=wide" if wide else ""}><h2>{html.escape(title)}</h2>{note}{content}</section>')
+
+    def ranking(title, rows, note=""):
+        if rows:
+            section(title, html_bars([(name, cnt, f"{cnt:,}") for name, cnt in rows]), note)
+
+    change = stats["change"]
+    changes = dict(change["changes"]) if change else {}
+    tiles = "".join(
+        f'<div><dt>{label}</dt><dd class="value">{value:,}</dd>'
+        + (f'<dd class="note">{changes[key]} from {change["year"]}</dd>' if key in changes else "")
+        + "</div>"
+        for label, key, value in [
+            ("Messages", "Total", stats["total"]),
+            ("Sent", "Sent", stats["sent"]),
+            ("Received", "Received", stats["received"]),
+            ("Reactions given", "Reactions given", stats["reactions_given"]),
+            ("Reactions received", "", stats["reactions_received"]),
+        ])
+    compared = f'<p class="note wide">Compared with {change["year"]}{change["notes"]}</p>' if change and change["notes"] else ""
+    sections.append(f'<div class="card">{card_svg}</div><dl class="tiles">{tiles}{compared}</dl>')
+
+    section("Messages by month", html_columns(stats["months"], MONTHS, "messages"), wide=True)
+    if stats["sent"]:
+        hours = [(format_hour(hour), cnt) for hour, cnt in enumerate(stats["hourly"])]
+        ticks = [label if hour % 6 == 0 else "" for hour, (label, _) in enumerate(hours)]
+        section("When you text", html_columns(hours, ticks, "sent", "hours"),
+                texting_style(stats["hourly"]), wide=True)
+
+    ranking("Most texted", stats["top_contacts"], "One-on-one chats")
+    ranking("Busiest groups", stats["groups"])
+    if stats["streaks"]:
+        section("Longest streaks", html_bars([
+            (f"{name} ({first:%b %d} – {last:%b %d})", length, f"{length} days")
+            for name, length, first, last in stats["streaks"]]), "Days in a row you both texted")
+    section("Blue and green bubbles", html_bars([
+        (service, cnt, f"{cnt:,} ({100 * cnt / stats['total']:.1f}%)")
+        for service, cnt in stats["bubbles"]]), "iMessage is blue. SMS and RCS are green.")
+    if stats["conversations"]:
+        section("Who texts first, and who replies faster", html_table(
+            ["", "You start", "They start", "Your reply", "Their reply"],
+            [(row["name"], f"{row['starts']['You']:,}", f"{row['starts']['Them']:,}",
+              row["replies"].get("You", "—"), row["replies"].get("Them", "—"))
+             for row in stats["conversations"]]),
+            "A conversation starts after 8 quiet hours. Reply times are medians, within 8 hours.", wide=True)
+    skipped = describe_skipped(stats["emoji_skipped"]) if stats["emoji_skipped"] else ""
+    ranking("Your most-used emoji", stats["top_emoji"], f"In messages you sent. {skipped}".strip())
+    ranking("Top reactions", stats["top_reactions"], "From everyone")
+    ranking("Your reaction style", stats["reaction_style"])
+    ranking("Your custom reactions", stats["custom_reactions"])
+    ranking("Top green bubble contacts", stats["green_contacts"], "Consider Signal!")
+    if stats["contacts_by_month"]:
+        months = "".join(
+            f"<div><h3>{month}</h3>{html_table(['', 'Messages'], [(name, f'{cnt:,}') for name, cnt in top])}</div>"
+            for month, top in stats["contacts_by_month"])
+        section("Most texted by month", f'<details><summary>Show every month</summary><div class="months">{months}</div></details>',
+                "One-on-one chats", wide=True)
+
+    page = HTML_PAGE.replace("@@YEAR@@", str(stats["year"]))
+    page = page.replace("@@MADE@@", datetime.now().strftime("%Y-%m-%d %H:%M"))
+    return page.replace("@@BODY@@", "\n".join(sections))
+
+
+def write_html(page, year, filename=None):
+    """Save the report page, readable only by this user because it has contact names."""
+    target = Path(filename or f"imessage-wrapped-{year}.html")
+    target.touch(mode=0o600)
+    target.chmod(0o600)
+    target.write_text(page, encoding="utf-8")
+    print(f"\n🌐 Report page saved to {target}")
+    print(f"   Open it with: open {shlex.quote(str(target))}")
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    streak_name = pop_streak_name(args)
+    csv_export, csv_filename = pop_flag(args, "--csv")
+    card_export, card_filename = pop_flag(args, "--card")
+    html_export, html_filename = pop_flag(args, "--html")
+    if streak_name and not (card_export or html_export):
+        sys.exit("❌ --streak-name only changes the card, so use it with --card or --html")
+    year = int(args[0]) if args else datetime.now().year - 1
+
+    print(f"\n🎁 iMessage Wrapped {year}\n")
+    print("=" * 40)
+
+    db = get_db()
+    cur = db.cursor()
+    hide_self_chats(cur)
+    stats = collect_stats(cur, year)
     db.close()
+
+    if stats is None:
+        print(f"No messages found for {year}.")
+        print("Try a different year: python3 imessage-wrapped.py 2024")
+        sys.exit(0)
+
+    print_report(stats)
+    if csv_export:
+        write_csv(build_csv_rows(stats), year, csv_filename)
+    if card_export or html_export:
+        if streak_name and not stats["streaks"]:
+            print(f"\n⚠️  There's no streak in {year}, so --streak-name wasn't used.")
+        card = build_card(stats, streak_name)
+        if card_export:
+            write_card(card, year, card_filename)
+        if html_export:
+            write_html(build_html(stats, card), year, html_filename)
+
 
 if __name__ == "__main__":
     main()
