@@ -118,6 +118,36 @@ def get_db():
         print("Grant Full Disk Access to your terminal in System Settings.")
         sys.exit(1)
 
+def hide_self_chats(cur):
+    """
+    Create counted_message, a temporary view of every message except those in
+    chats with yourself. Read stats from it. The database itself isn't changed.
+    """
+    cur.execute("CREATE TEMP TABLE self_message (id INTEGER PRIMARY KEY)")
+    columns = {row[1] for row in cur.execute("PRAGMA table_info(message)")}
+    if "destination_caller_id" in columns:
+        # It's a chat with yourself if messages from its address were sent to that same address
+        cur.execute(f"""
+            INSERT OR IGNORE INTO self_message
+            SELECT message_id FROM chat_message_join WHERE chat_id IN (
+                SELECT c.ROWID
+                FROM chat c
+                JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
+                JOIN handle h ON chj.handle_id = h.ROWID
+                JOIN chat_message_join cmj ON c.ROWID = cmj.chat_id
+                JOIN message m ON cmj.message_id = m.ROWID
+                WHERE c.style = {DIRECT_CHAT} AND m.is_from_me = 0
+                AND LOWER(m.destination_caller_id) = LOWER(h.id)
+            )
+        """)
+    cur.execute("""
+        CREATE TEMP VIEW counted_message AS
+        SELECT ROWID AS id, date, is_from_me, service, item_type, text, attributedBody,
+            associated_message_type, associated_message_emoji
+        FROM message WHERE ROWID NOT IN (SELECT id FROM self_message)
+    """)
+
+
 def period_filter(start, end):
     """SQL condition for messages from start up to, but not including, end (local time)."""
     return f"{LOCAL_TIME} >= '{start}' AND {LOCAL_TIME} < '{end}'"
@@ -188,15 +218,15 @@ def get_direct_messages(cur, year, contacts):
     """
     start = datetime(year, 1, 1) - CONVERSATION_GAP
     cur.execute(f"""
-        SELECT m.ROWID, h.id, m.is_from_me, {LOCAL_TIME}, m.service, m.date
-        FROM message m
-        JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+        SELECT m.id, h.id, m.is_from_me, {LOCAL_TIME}, m.service, m.date
+        FROM counted_message m
+        JOIN chat_message_join cmj ON m.id = cmj.message_id
         JOIN chat c ON cmj.chat_id = c.ROWID
         JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
         JOIN handle h ON chj.handle_id = h.ROWID
         WHERE {period_filter(start, f"{year + 1}-01-01")}
         AND {IS_MESSAGE} AND c.style = {DIRECT_CHAT}
-        ORDER BY m.date, m.ROWID
+        ORDER BY m.date, m.id
     """)
     messages = {}
     for row_id, address, sent, local, service, date in cur.fetchall():
@@ -216,7 +246,7 @@ def get_totals(cur, start, end):
             COUNT(CASE WHEN {IS_MESSAGE} AND is_from_me = 0 THEN 1 END),
             COUNT(CASE WHEN {IS_REACTION} AND is_from_me = 1 THEN 1 END),
             COUNT(CASE WHEN {IS_REACTION} AND is_from_me = 0 THEN 1 END)
-        FROM message
+        FROM counted_message
         WHERE {period_filter(start, end)}
     """)
     return cur.fetchone()
@@ -236,9 +266,9 @@ def get_groups(cur, year, contacts, limit=10):
     # Messages can split one group over several chats that share this ID
     group_id = "NULLIF(c.original_group_id, '')" if "original_group_id" in columns else "NULL"
     cur.execute(f"""
-        SELECT DISTINCT c.ROWID, COALESCE({group_id}, c.ROWID), c.display_name, m.ROWID
-        FROM message m
-        JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+        SELECT DISTINCT c.ROWID, COALESCE({group_id}, c.ROWID), c.display_name, m.id
+        FROM counted_message m
+        JOIN chat_message_join cmj ON m.id = cmj.message_id
         JOIN chat c ON cmj.chat_id = c.ROWID
         WHERE {date_filter(year)} AND {IS_MESSAGE} AND c.style = {GROUP_CHAT}
         ORDER BY c.ROWID
@@ -352,7 +382,7 @@ def get_top_emoji(cur, year, limit=10):
     Only counts leave this function. Message text must never be printed or saved.
     """
     cur.execute(f"""
-        SELECT text, attributedBody FROM message
+        SELECT text, attributedBody FROM counted_message
         WHERE {date_filter(year)} AND {IS_MESSAGE} AND is_from_me = 1
     """)
     counts, shown, skipped = Counter(), {}, 0
@@ -394,7 +424,7 @@ def get_hourly_sent(cur, year):
     """Messages you sent in each local hour of the day, as a 24-item list."""
     cur.execute(f"""
         SELECT CAST(strftime('%H', {LOCAL_TIME}) AS INTEGER) as hour, COUNT(*)
-        FROM message
+        FROM counted_message
         WHERE {date_filter(year)} AND {IS_MESSAGE} AND is_from_me = 1
         GROUP BY hour
     """)
@@ -519,6 +549,7 @@ def main(argv=None):
 
     db = get_db()
     cur = db.cursor()
+    hide_self_chats(cur)
 
     csv_rows = []
     contacts = load_contacts()
@@ -560,7 +591,7 @@ def main(argv=None):
     end = f"{last_year}-{now:%m-%d %H:%M:%S}" if in_progress else f"{year}-01-01"
     previous = get_totals(cur, f"{last_year}-01-01", end)
     if previous[0]:
-        cur.execute(f"SELECT MIN({LOCAL_TIME}) FROM message WHERE {date_filter(last_year)}")
+        cur.execute(f"SELECT MIN({LOCAL_TIME}) FROM counted_message WHERE {date_filter(last_year)}")
         first = datetime.fromisoformat(cur.fetchone()[0])
         notes = ["same dates"] if in_progress else []
         if first.month > 1:
@@ -576,7 +607,7 @@ def main(argv=None):
     print(f"\n🏆 Your Reaction Style")
     cur.execute(f"""
         SELECT associated_message_type, COUNT(*) as cnt
-        FROM message
+        FROM counted_message
         WHERE {date_filter(year)}
         AND associated_message_type BETWEEN 2000 AND 2005
         AND is_from_me = 1
@@ -594,7 +625,7 @@ def main(argv=None):
     # --- Custom emoji reactions (given) ---
     cur.execute(f"""
         SELECT associated_message_emoji, COUNT(*) as cnt
-        FROM message
+        FROM counted_message
         WHERE {date_filter(year)}
         AND {IS_REACTION} AND associated_message_emoji IS NOT NULL
         AND is_from_me = 1
@@ -615,7 +646,7 @@ def main(argv=None):
         SELECT
             strftime('%m', {LOCAL_TIME}) as month,
             COUNT(*) as cnt
-        FROM message
+        FROM counted_message
         WHERE {date_filter(year)} AND {IS_MESSAGE}
         GROUP BY month
         ORDER BY month
@@ -699,7 +730,7 @@ def main(argv=None):
                 END
             ) as emoji,
             COUNT(*) as cnt
-        FROM message
+        FROM counted_message
         WHERE {date_filter(year)} AND {IS_REACTION}
         GROUP BY emoji
         HAVING emoji IS NOT NULL
@@ -713,7 +744,7 @@ def main(argv=None):
     # --- Blue vs Green Bubbles ---
     cur.execute(f"""
         SELECT COALESCE(NULLIF(service, ''), 'Unknown') as bubble, COUNT(*) as cnt
-        FROM message
+        FROM counted_message
         WHERE {date_filter(year)} AND {IS_MESSAGE}
         GROUP BY bubble
         ORDER BY cnt DESC

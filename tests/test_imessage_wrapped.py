@@ -207,6 +207,23 @@ class AccuracyTest(ReportTest):
         self.assertEqual(self.section("Bubbles")["iMessage"], "2")
         self.assertEqual(self.section("Top Groups"), {"Team": "2"})
 
+    def test_chat_with_yourself_is_left_out(self):
+        me = "+15035559999"
+        self.contacts(("Dad", None, [me], []))
+        own = self.messages.chat(me)
+        for day in range(1, 6):
+            self.send(own, 1, datetime(2025, 5, day, 23), sent=True, text="🎉")
+            self.send(own, 1, datetime(2025, 5, day, 23), to=me)
+        self.send(own, 1, sent=True, kind=2000)
+        self.send(self.messages.chat(ANN), 2, to=me)
+        rows = self.run_csv()
+        self.assertEqual(self.section("Messages"), {"Total": "2", "Sent": "0", "Received": "2"})
+        self.assertEqual(self.section("Reactions")["Given"], "0")
+        self.assertEqual(self.section("Bubbles")["iMessage"], "2")
+        self.assertEqual(self.section("Top Contacts"), {ANN: "2"})
+        self.assertFalse({"Streaks (days)", "Top Emoji", "Sent by Hour"} & {row[0] for row in rows})
+        self.assertFalse([row for row in rows if "Dad" in row[1]])
+
     def test_group_name_cannot_be_a_spreadsheet_formula(self):
         self.send(self.messages.chat(ANN, BOB, name='=HYPERLINK("http://x")'), 1)
         self.assertEqual(self.section("Top Groups"), {'\'=HYPERLINK("http://x")': "1"})
@@ -307,10 +324,10 @@ class GroupTest(ReportTest):
             self.messages.message(chat, datetime(2025, 5, 1, 9))
         self.assertEqual(self.section("Top Groups"), {"New name": "2"})
 
-    def test_database_without_group_ids(self):
+    def test_database_without_newer_columns(self):
         self.messages.db.close()
         self.script.DB_PATH = self.dir / "old.db"
-        self.messages = MessageDB(self.script.DB_PATH, group_ids=False)
+        self.messages = MessageDB(self.script.DB_PATH, newer_columns=False)
         self.messages.message(self.messages.chat(ANN, BOB, name="Team"), datetime(2025, 5, 1, 9))
         self.assertEqual(self.section("Top Groups"), {"Team": "1"})
 

@@ -18,14 +18,15 @@ def load_script():
 
 
 class MessageDB:
-    def __init__(self, path, group_ids=True):
+    def __init__(self, path, newer_columns=True):
         self.db = sqlite3.connect(path)
-        self.group_ids = group_ids
-        group_column = ", original_group_id TEXT" if group_ids else ""
+        self.newer_columns = newer_columns
+        group_column = ", original_group_id TEXT" if newer_columns else ""
+        address_column = ", destination_caller_id TEXT" if newer_columns else ""
         self.db.executescript(f"""
             CREATE TABLE message (date INTEGER, is_from_me INTEGER, service TEXT,
                 associated_message_type INTEGER, associated_message_emoji TEXT,
-                text TEXT, attributedBody BLOB, item_type INTEGER);
+                text TEXT, attributedBody BLOB, item_type INTEGER{address_column});
             CREATE TABLE handle (id TEXT, service TEXT);
             CREATE TABLE chat (style INTEGER, display_name TEXT{group_column});
             CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
@@ -37,7 +38,7 @@ class MessageDB:
         style = style or (DIRECT if len(handles) == 1 else GROUP)
         chat_id = self.db.execute(
             "INSERT INTO chat (style, display_name) VALUES (?, ?)", (style, name)).lastrowid
-        if self.group_ids:
+        if self.newer_columns:
             self.db.execute(
                 "UPDATE chat SET original_group_id = ? WHERE ROWID = ?", (group_id, chat_id))
         for handle in handles:
@@ -46,12 +47,17 @@ class MessageDB:
         return chat_id
 
     def message(self, chat_id, when, sent=False, service="iMessage", kind=0, emoji=None,
-                text=None, body=None, item_type=0):
+                text=None, body=None, item_type=0, to=None):
         """Add a message at a local datetime."""
         date = (int(when.timestamp()) - APPLE_EPOCH_OFFSET) * 1_000_000_000
         message_id = self.db.execute(
-            "INSERT INTO message VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            """INSERT INTO message (date, is_from_me, service, associated_message_type,
+                associated_message_emoji, text, attributedBody, item_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (date, int(sent), service, kind, emoji, text, body, item_type)).lastrowid
+        if to:
+            self.db.execute(
+                "UPDATE message SET destination_caller_id = ? WHERE ROWID = ?", (to, message_id))
         self.db.execute("INSERT INTO chat_message_join VALUES (?, ?, ?)", (chat_id, message_id, date))
         return message_id
 
