@@ -10,15 +10,16 @@ Requires: Full Disk Access for Terminal
 """
 
 import csv
+import glob
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
-from datetime import date, datetime, timedelta
-from functools import lru_cache
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 def pop_flag(args, flag):
     """Remove a flag and its optional filename from args. Returns (present, filename)."""
@@ -40,6 +41,14 @@ APPLE_EPOCH_OFFSET = 978307200
 
 # SQL expression for a message's date and time in this Mac's time zone
 LOCAL_TIME = f"datetime(date/1000000000 + {APPLE_EPOCH_OFFSET}, 'unixepoch', 'localtime')"
+
+# Codes 2000-2007 add a reaction. 3000-3007 record that one was removed.
+IS_REACTION = "associated_message_type BETWEEN 2000 AND 2007"
+
+# chat.style for one-on-one chats
+DIRECT_CHAT = 45
+
+GREEN_SERVICES = ("SMS", "RCS")
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -81,89 +90,78 @@ def date_filter(year):
         AND {LOCAL_TIME} < '{year + 1}-01-01'
     """
 
-@lru_cache(maxsize=None)
-def get_contact_name(contact_id):
+def phone_key(number):
     """
-    Look up a contact's name from the Contacts database.
-    Falls back to the contact_id (phone/email) if not found.
+    Digits to match a phone number on. Uses the last ten, so country codes and
+    formatting don't matter, and keeps shorter numbers such as short codes whole.
     """
-    # Try multiple common Contacts database locations
-    contacts_paths = [
-        CONTACTS_DB_PATH,
-        Path.home() / "Library/Application Support/AddressBook/Sources/*/AddressBook-v22.abcddb"
-    ]
+    return "".join(filter(str.isdigit, number))[-10:]
 
-    for path_pattern in contacts_paths:
-        # Handle glob patterns
-        if '*' in str(path_pattern):
-            import glob
-            matching_paths = glob.glob(str(path_pattern))
-            paths_to_try = [Path(p) for p in matching_paths]
-        else:
-            paths_to_try = [path_pattern]
 
-        for contacts_path in paths_to_try:
-            if not contacts_path.exists():
-                continue
+def load_contacts():
+    """Map phone keys and lowercase emails to names, from every Contacts source."""
+    names = {}
+    sources = glob.glob(str(CONTACTS_DB_PATH.parent / "Sources" / "*" / CONTACTS_DB_PATH.name))
+    for path in [str(CONTACTS_DB_PATH), *sorted(sources)]:
+        if not Path(path).exists():
+            continue
+        try:
+            contacts_db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            for table, column, key in [
+                ("ZABCDPHONENUMBER", "ZFULLNUMBER", phone_key),
+                ("ZABCDEMAILADDRESS", "ZADDRESS", str.lower),
+            ]:
+                rows = contacts_db.execute(f"""
+                    SELECT a.{column}, r.ZFIRSTNAME, r.ZLASTNAME
+                    FROM {table} a JOIN ZABCDRECORD r ON r.Z_PK = a.ZOWNER
+                    WHERE a.{column} IS NOT NULL
+                """)
+                for address, first, last in rows:
+                    name = " ".join(part for part in (first, last) if part)
+                    if name and key(address):
+                        names.setdefault(key(address), name)
+            contacts_db.close()
+        except sqlite3.DatabaseError:
+            # Contacts are optional, so fall back to phone numbers and emails
+            continue
+    return names
 
-            try:
-                contacts_db = sqlite3.connect(f"file:{contacts_path}?mode=ro", uri=True)
-                cur = contacts_db.cursor()
 
-                # Normalize the contact_id for comparison
-                normalized_id = contact_id.strip()
-                if normalized_id.startswith('+'):
-                    # Try with and without country code
-                    search_patterns = [normalized_id, normalized_id[1:], normalized_id[2:]]
-                else:
-                    search_patterns = [normalized_id]
+def get_contact_name(address, contacts):
+    """Name for a phone number or email, or the address itself if unknown."""
+    address = address.strip()
+    if "@" in address:
+        return contacts.get(address.lower(), address.lower())
+    return contacts.get(phone_key(address), address)
 
-                # Also add a digits-only pattern to handle formatted numbers like (503) 555-1234
-                digits_only = ''.join(filter(str.isdigit, normalized_id))
-                if digits_only and digits_only not in search_patterns:
-                    if len(digits_only) == 11 and digits_only.startswith('1'):
-                        search_patterns.extend([digits_only, digits_only[1:]])
-                    else:
-                        search_patterns.append(digits_only)
 
-                # Query the Contacts database for a matching phone number or email
-                for pattern in search_patterns:
-                    cur.execute("""
-                        SELECT ZABCDRECORD.ZFIRSTNAME, ZABCDRECORD.ZLASTNAME
-                        FROM ZABCDRECORD
-                        JOIN ZABCDPHONENUMBER ON ZABCDRECORD.Z_PK = ZABCDPHONENUMBER.ZOWNER
-                        WHERE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            ZABCDPHONENUMBER.ZFULLNUMBER,
-                            ' ', ''), '-', ''), '(', ''), ')', ''), '+', '') LIKE ?
-                        LIMIT 1
-                    """, (f"%{pattern}%",))
-                    result = cur.fetchone()
+class DirectMessage(NamedTuple):
+    person: str     # Contact name, so someone's phone and email count as one person
+    sent: bool
+    local: datetime
+    service: str
 
-                    if not result:
-                        # Try email lookup
-                        cur.execute("""
-                            SELECT ZABCDRECORD.ZFIRSTNAME, ZABCDRECORD.ZLASTNAME
-                            FROM ZABCDRECORD
-                            JOIN ZABCDEMAILADDRESS ON ZABCDRECORD.Z_PK = ZABCDEMAILADDRESS.ZOWNER
-                            WHERE ZABCDEMAILADDRESS.ZADDRESS = ?
-                            LIMIT 1
-                        """, (pattern,))
-                        result = cur.fetchone()
 
-                    if result:
-                        first_name, last_name = result
-                        contacts_db.close()
-                        # Build full name
-                        parts = [p for p in [first_name, last_name] if p]
-                        return " ".join(parts) if parts else contact_id
+def get_direct_messages(cur, year, contacts):
+    """One-on-one messages for the year in time order, each counted once."""
+    cur.execute(f"""
+        SELECT m.ROWID, h.id, m.is_from_me, {LOCAL_TIME}, m.service
+        FROM message m
+        JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+        JOIN chat c ON cmj.chat_id = c.ROWID
+        JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
+        JOIN handle h ON chj.handle_id = h.ROWID
+        WHERE {date_filter(year)} AND m.associated_message_type = 0 AND c.style = {DIRECT_CHAT}
+        ORDER BY m.date, m.ROWID
+    """)
+    messages = {}
+    for row_id, address, sent, local, service in cur.fetchall():
+        if row_id not in messages:
+            messages[row_id] = DirectMessage(
+                get_contact_name(address, contacts), bool(sent),
+                datetime.fromisoformat(local), service)
+    return list(messages.values())
 
-                contacts_db.close()
-            except (sqlite3.OperationalError, sqlite3.DatabaseError):
-                # Database access failed, continue to next path
-                continue
-
-    # Return original contact_id if no name found
-    return contact_id
 
 def write_csv(csv_rows, year, filename=None):
     """Write collected stats to a CSV file."""
@@ -211,29 +209,18 @@ def longest_streak(days):
     return best
 
 
-def get_streaks(cur, year, limit=5):
+def get_streaks(messages, limit=5):
     """
     Longest daily streaks in one-on-one chats: [(name, length, first day, last day)].
     A day counts only if you both sent a message, so automated texts don't qualify.
     """
-    cur.execute(f"""
-        SELECT h.id, date({LOCAL_TIME}) as day
-        FROM message m
-        JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
-        JOIN chat_handle_join chj ON cmj.chat_id = chj.chat_id
-        JOIN handle h ON chj.handle_id = h.ROWID
-        WHERE {date_filter(year)}
-        AND m.associated_message_type = 0
-        AND cmj.chat_id IN (
-            SELECT chat_id FROM chat_handle_join GROUP BY chat_id HAVING COUNT(*) = 1
-        )
-        GROUP BY h.id, day
-        HAVING MIN(m.is_from_me) = 0 AND MAX(m.is_from_me) = 1
-    """)
-    # Merge by name so someone's phone number and email count as one person
+    sides = defaultdict(set)
+    for message in messages:
+        sides[message.person, message.local.date()].add(message.sent)
     days = defaultdict(set)
-    for contact, day in cur.fetchall():
-        days[get_contact_name(contact)].add(date.fromisoformat(day))
+    for (person, day), seen in sides.items():
+        if len(seen) == 2:
+            days[person].add(day)
     streaks = [(name, *longest_streak(d)) for name, d in days.items()]
     streaks = [s for s in streaks if s[1] >= 2]
     return sorted(streaks, key=lambda s: -s[1])[:limit]
@@ -322,6 +309,7 @@ def main(argv=None):
     cur = db.cursor()
 
     csv_rows = []
+    direct = get_direct_messages(cur, year, load_contacts())
 
     # --- Message counts ---
     cur.execute(f"""
@@ -337,6 +325,7 @@ def main(argv=None):
     if total == 0:
         print(f"No messages found for {year}.")
         print("Try a different year: python3 imessage-wrapped.py 2024")
+        db.close()
         sys.exit(0)
 
     print(f"\n📱 Messages")
@@ -355,7 +344,7 @@ def main(argv=None):
             SUM(CASE WHEN is_from_me = 1 THEN 1 ELSE 0 END) as given,
             SUM(CASE WHEN is_from_me = 0 THEN 1 ELSE 0 END) as received
         FROM message
-        WHERE {date_filter(year)} AND associated_message_type >= 2000
+        WHERE {date_filter(year)} AND {IS_REACTION}
     """)
     given, got = cur.fetchone()
     given = given or 0
@@ -393,7 +382,7 @@ def main(argv=None):
         SELECT associated_message_emoji, COUNT(*) as cnt
         FROM message
         WHERE {date_filter(year)}
-        AND associated_message_emoji IS NOT NULL
+        AND {IS_REACTION} AND associated_message_emoji IS NOT NULL
         AND is_from_me = 1
         GROUP BY associated_message_emoji
         ORDER BY cnt DESC
@@ -433,6 +422,7 @@ def main(argv=None):
         spark = "".join("▁▂▃▄▅▆▇█"[round(7 * cnt / hourly[peak])] for cnt in hourly)
         print(f"\n⏰ When You Text")
         print(f"   {texting_style(hourly)}")
+        csv_rows.append(("Texting Style", "Style", texting_style(hourly)))
         print(f"   Busiest hour: {format_hour(peak)}  ({hourly[peak]:,} sent)")
         print(f"   {spark}")
         print(f"   12a   6a    12p   6p")
@@ -440,12 +430,13 @@ def main(argv=None):
             csv_rows.append(("Sent by Hour", format_hour(hour), cnt))
 
     # --- Streaks ---
-    streaks = get_streaks(cur, year)
+    streaks = get_streaks(direct)
     if streaks:
         print(f"\n🔥 Longest Streaks (days in a row you both texted)")
         for name, length, first, last in streaks:
             print(f"   {name}  {length} days  ({first:%b %d} – {last:%b %d})")
             csv_rows.append(("Streaks (days)", name, length))
+            csv_rows.append(("Streak Dates", name, f"{first} to {last}"))
 
     # --- Top reactions overall ---
     print(f"\n🌟 Top Reactions (All)")
@@ -463,7 +454,7 @@ def main(argv=None):
             ) as emoji,
             COUNT(*) as cnt
         FROM message
-        WHERE {date_filter(year)} AND associated_message_type >= 2000
+        WHERE {date_filter(year)} AND {IS_REACTION}
         GROUP BY emoji
         HAVING emoji IS NOT NULL
         ORDER BY cnt DESC
@@ -475,103 +466,50 @@ def main(argv=None):
 
     # --- Blue vs Green Bubbles ---
     cur.execute(f"""
-        SELECT
-            service,
-            COUNT(*) as cnt
+        SELECT COALESCE(NULLIF(service, ''), 'Unknown') as bubble, COUNT(*) as cnt
         FROM message
         WHERE {date_filter(year)} AND associated_message_type = 0
-        AND service IS NOT NULL
-        GROUP BY service
+        GROUP BY bubble
         ORDER BY cnt DESC
     """)
-    bubble_rows = cur.fetchall()
-    if bubble_rows:
-        print(f"\n🔵🟢 Blue vs Green Bubbles")
-        bubble_data = {row[0]: row[1] for row in bubble_rows}
-        bubble_total = sum(bubble_data.values())
-        imessage_cnt = bubble_data.get("iMessage", 0)
-        sms_cnt = bubble_data.get("SMS", 0)
-        imessage_pct = 100 * imessage_cnt / bubble_total if bubble_total else 0
-        sms_pct = 100 * sms_cnt / bubble_total if bubble_total else 0
-        print(f"   🔵 iMessage (blue):      {imessage_cnt:,}  ({imessage_pct:.1f}%)")
-        print(f"   🟢 SMS/Android (green):  {sms_cnt:,}  ({sms_pct:.1f}%)")
+    bubbles = {"iMessage": 0, "SMS": 0, **dict(cur.fetchall())}
+    labels = {
+        "iMessage": "🔵 iMessage (blue):",
+        "SMS": "🟢 SMS (green):",
+        "RCS": "🟢 RCS (green):",
+    }
+    print(f"\n🔵🟢 Blue vs Green Bubbles")
+    for service, cnt in bubbles.items():
+        print(f"   {labels.get(service, f'⚪ {service}:'):<21} {cnt:,}  ({100 * cnt / total:.1f}%)")
+        csv_rows.append(("Bubbles", service, cnt))
 
     # --- Top green bubble contacts ---
-    cur.execute(f"""
-        SELECT
-            h.id as contact,
-            COUNT(*) as cnt
-        FROM message m
-        JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
-        JOIN chat c ON cmj.chat_id = c.ROWID
-        JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
-        JOIN handle h ON chj.handle_id = h.ROWID
-        WHERE {date_filter(year)}
-        AND m.associated_message_type = 0
-        AND m.service = 'SMS'
-        GROUP BY h.id
-        ORDER BY cnt DESC
-        LIMIT 10
-    """)
-    green_contacts = cur.fetchall()
+    green_contacts = Counter(m.person for m in direct if m.service in GREEN_SERVICES).most_common(10)
     if green_contacts:
         print(f"\n📲 Top Green Bubble Contacts (consider Signal! 😎)")
-        for contact, cnt in green_contacts:
-            name = get_contact_name(contact)
+        for name, cnt in green_contacts:
             print(f"   {name}  {cnt:,}")
+            csv_rows.append(("Top Green Bubble Contacts", name, cnt))
 
     # --- Top 10 most texted contacts (yearly) ---
-    print(f"\n👥 Top 10 Most Texted")
-    cur.execute(f"""
-        SELECT
-            h.id as contact,
-            COUNT(*) as cnt
-        FROM message m
-        JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
-        JOIN chat c ON cmj.chat_id = c.ROWID
-        JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
-        JOIN handle h ON chj.handle_id = h.ROWID
-        WHERE {date_filter(year)} AND m.associated_message_type = 0
-        GROUP BY h.id
-        ORDER BY cnt DESC
-        LIMIT 10
-    """)
-    top_contacts = cur.fetchall()
-    if top_contacts:
-        for contact, cnt in top_contacts:
-            name = get_contact_name(contact)
-            print(f"   {name}  {cnt:,}")
-            csv_rows.append(("Top Contacts", name, cnt))
-    else:
-        print("   (no contact data available)")
+    print(f"\n👥 Top 10 Most Texted (one-on-one)")
+    top_contacts = Counter(m.person for m in direct).most_common(10)
+    for name, cnt in top_contacts:
+        print(f"   {name}  {cnt:,}")
+        csv_rows.append(("Top Contacts", name, cnt))
+    if not top_contacts:
+        print("   (no one-on-one messages)")
 
     # --- Top 10 most texted by month ---
-    print(f"\n📅 Top 10  Most Texted by Month")
+    if direct:
+        print(f"\n📅 Top 10 Most Texted by Month (one-on-one)")
     for i, month_name in enumerate(MONTHS, 1):
-        month_str = f"{i:02d}"
-        cur.execute(f"""
-            SELECT
-                h.id as contact,
-                COUNT(*) as cnt
-            FROM message m
-            JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
-            JOIN chat c ON cmj.chat_id = c.ROWID
-            JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
-            JOIN handle h ON chj.handle_id = h.ROWID
-            WHERE {date_filter(year)}
-            AND m.associated_message_type = 0
-            AND strftime('%m', {LOCAL_TIME}) = '{month_str}'
-            GROUP BY h.id
-            ORDER BY cnt DESC
-            LIMIT 10
-        """)
-        month_data = cur.fetchall()
-        if month_data:
+        month_contacts = Counter(m.person for m in direct if m.local.month == i).most_common(10)
+        if month_contacts:
             print(f"\n   {month_name}:")
-            for contact, cnt in month_data:
-                name = get_contact_name(contact)
-                print(f"      {name}  {cnt:,}")
-                csv_rows.append((f"Top Contacts by Month", f"{month_name} - {name}", cnt))
+        for name, cnt in month_contacts:
+            print(f"      {name}  {cnt:,}")
+            csv_rows.append(("Top Contacts by Month", f"{month_name} - {name}", cnt))
 
     print("\n" + "=" * 40)
     print(f"📊 Data from ~/Library/Messages/chat.db")

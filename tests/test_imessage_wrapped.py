@@ -126,5 +126,83 @@ class BaselineTest(ReportTest):
         self.assertEqual(caught.exception.code, 0)
 
 
+class AccuracyTest(ReportTest):
+    def send(self, chat, count, start=datetime(2025, 5, 1, 9), **kwargs):
+        for i in range(count):
+            self.messages.message(chat, start + timedelta(minutes=i), **kwargs)
+
+    def test_group_messages_credit_no_member(self):
+        self.send(self.messages.chat(ANN, BOB, "+15035550003", name="Team"), 30)
+        self.assertEqual(self.section("Top Contacts"), {})
+        self.assertEqual(self.section("Top Contacts by Month"), {})
+
+    def test_group_messages_still_count_in_totals(self):
+        self.send(self.messages.chat(ANN, BOB), 30)
+        self.assertEqual(self.section("Messages")["Total"], "30")
+        self.assertEqual(self.section("Messages by Month")["May"], "30")
+        self.assertEqual(self.section("Bubbles")["iMessage"], "30")
+
+    def test_group_with_one_member_left_is_still_a_group(self):
+        chat = self.messages.chat(ANN, style=GROUP)
+        for day in range(3):
+            self.send(chat, 1, datetime(2025, 5, 1 + day, 9))
+            self.send(chat, 1, datetime(2025, 5, 1 + day, 10), sent=True)
+        self.assertEqual(self.section("Top Contacts"), {})
+        self.assertEqual(self.section("Streaks (days)"), {})
+
+    def test_phone_and_email_merge(self):
+        self.contacts(("Ann", "Example", ["(503) 555-0001"], ["Ann@Example.com"]))
+        self.send(self.messages.chat(ANN), 10)
+        self.send(self.messages.chat("ann@example.com"), 5)
+        self.assertEqual(self.section("Top Contacts"), {"Ann Example": "15"})
+        self.assertEqual(self.section("Top Contacts by Month"), {"May - Ann Example": "15"})
+
+    def test_split_contact_outside_top_ten_qualifies_when_combined(self):
+        self.contacts(("Ann", "Example", [ANN], ["ann@example.com"]))
+        for i in range(10):
+            self.send(self.messages.chat(f"+1503555010{i}"), 8)
+        self.send(self.messages.chat(ANN), 5)
+        self.send(self.messages.chat("ann@example.com"), 5)
+        self.assertEqual(self.section("Top Contacts")["Ann Example"], "10")
+
+    def test_short_code_does_not_match_a_longer_number(self):
+        self.contacts(("Ann", "Example", ["+1 (503) 723-4500"], []))
+        self.send(self.messages.chat(SHORT_CODE), 3)
+        self.assertEqual(self.section("Top Contacts"), {SHORT_CODE: "3"})
+
+    def test_removed_reactions_are_not_counted(self):
+        chat = self.messages.chat(ANN)
+        self.send(chat, 1)
+        self.send(chat, 1, sent=True, kind=2001)
+        self.send(chat, 1, sent=True, kind=3000)
+        self.send(chat, 1, sent=True, kind=3006, emoji="🫡")
+        self.assertEqual(self.section("Reactions")["Given"], "1")
+        self.assertEqual(self.section("Custom Reactions"), {})
+        self.assertEqual(self.section("Top Reactions"), {"👍": "1"})
+
+    def test_bubbles_account_for_every_message(self):
+        chat = self.messages.chat(ANN)
+        for service, count in [("iMessage", 5), ("SMS", 4), ("RCS", 3), ("Pigeon", 2), (None, 1), ("", 1)]:
+            self.send(chat, count, service=service)
+        bubbles = self.section("Bubbles")
+        self.assertEqual(bubbles, {"iMessage": "5", "SMS": "4", "RCS": "3", "Pigeon": "2", "Unknown": "2"})
+        self.assertEqual(sum(map(int, bubbles.values())), int(self.section("Messages")["Total"]))
+        self.assertEqual(self.section("Top Green Bubble Contacts"), {ANN: "7"})
+
+    def test_csv_has_texting_style_and_streak_dates(self):
+        chat = self.messages.chat(ANN)
+        for day in (1, 2):
+            self.send(chat, 1, datetime(2025, 5, day, 23))
+            self.send(chat, 1, datetime(2025, 5, day, 23, 5), sent=True)
+        self.assertEqual(self.section("Texting Style"), {"Style": "🦉 Night owl"})
+        self.assertEqual(self.section("Streak Dates"), {ANN: "2025-05-01 to 2025-05-02"})
+
+    def test_message_listed_in_two_chats_counts_once(self):
+        chat, other = self.messages.chat(ANN), self.messages.chat(ANN)
+        message = self.messages.message(chat, datetime(2025, 5, 1, 9))
+        self.messages.db.execute("INSERT INTO chat_message_join VALUES (?, ?, 0)", (other, message))
+        self.assertEqual(self.section("Top Contacts"), {ANN: "1"})
+
+
 if __name__ == "__main__":
     unittest.main()
