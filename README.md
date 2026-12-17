@@ -49,6 +49,9 @@ python3 imessage-wrapped.py --card --streak-name Mom     # say who your longest 
 # Make a report page with charts, to open in your browser
 python3 imessage-wrapped.py --html                       # saves imessage-wrapped-<year>.html
 python3 imessage-wrapped.py 2024 --html my-year.html     # specific year and filename
+
+# Check what the script can read, and which years have messages (JSON, no names)
+python3 imessage-wrapped.py --check
 ```
 
 <img width="640" alt="Report page with the card, totals, and charts of messages by month and by hour. The people and numbers are made up." src="docs/images/report-page.png" />

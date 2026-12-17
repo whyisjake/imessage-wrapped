@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && out=$(PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests 2>&1) || { echo \"$out\" | tail -30 >&2; exit 2; }"
+          }
+        ]
+      }
+    ]
+  }
+}

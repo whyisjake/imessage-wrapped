@@ -4,6 +4,7 @@ iMessage Wrapped — Your year in emoji and reactions
 
 Usage: python3 imessage-wrapped.py [year] [--csv [filename.csv]] [--card [filename.png]]
        [--html [filename.html]] [--streak-name NAME]
+       python3 imessage-wrapped.py --check [year]
 Default: Current year - 1
 
 Requires: Full Disk Access for Terminal
@@ -13,6 +14,7 @@ Requires: Full Disk Access for Terminal
 import csv
 import glob
 import html
+import json
 import re
 import shlex
 import shutil
@@ -186,9 +188,8 @@ def load_contacts():
     names = {}
     sources = glob.glob(str(CONTACTS_DB_PATH.parent / "Sources" / "*" / CONTACTS_DB_PATH.name))
     for path in [str(CONTACTS_DB_PATH), *sorted(sources)]:
-        if not Path(path).exists():
-            continue
         try:
+            # Opening it read-only fails if it's missing or can't be read
             contacts_db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
             for table, column, key in [
                 ("ZABCDPHONENUMBER", "ZFULLNUMBER", phone_key),
@@ -204,7 +205,7 @@ def load_contacts():
                     if name and key(address):
                         names.setdefault(key(address), name)
             contacts_db.close()
-        except sqlite3.DatabaseError:
+        except (OSError, sqlite3.DatabaseError):
             # Contacts are optional, so fall back to phone numbers and emails
             continue
     return names
@@ -1090,8 +1091,72 @@ def write_html(page, year, filename=None):
     print(f"   Open it with: open {shlex.quote(str(target))}")
 
 
+def database_state(path):
+    """
+    Whether a database is "ok", "denied", "missing" or "unreadable" (there,
+    but not a database). Path.exists() can't tell denied from missing: without
+    access, newer Python versions say it's missing.
+    """
+    try:
+        with open(path, "rb") as f:
+            f.read(1)
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            db.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        finally:
+            db.close()
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except (PermissionError, sqlite3.OperationalError):
+        return "denied"
+    except (OSError, sqlite3.DatabaseError):
+        return "unreadable"
+    return "ok"
+
+
+def contacts_state():
+    """Like database_state, for every Contacts source together."""
+    folder = CONTACTS_DB_PATH.parent
+    paths = [CONTACTS_DB_PATH]
+    try:
+        paths += [source / CONTACTS_DB_PATH.name for source in (folder / "Sources").iterdir()]
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except PermissionError:
+        return "denied"
+    states = {database_state(path) for path in paths}
+    return next((s for s in ("denied", "ok", "unreadable") if s in states), "missing")
+
+
+def check_access(year=None):
+    """What the Mac app needs to know before it makes a report. Has no names or messages."""
+    result = {"messages": database_state(DB_PATH), "contacts": contacts_state(), "years": []}
+    streak = False
+    if result["messages"] == "ok":
+        db = get_db()
+        cur = db.cursor()
+        hide_self_chats(cur)
+        cur.execute(f"""
+            SELECT DISTINCT CAST(strftime('%Y', {LOCAL_TIME}) AS INTEGER) AS year
+            FROM counted_message WHERE {IS_MESSAGE} ORDER BY year
+        """)
+        result["years"] = [row[0] for row in cur.fetchall()]
+        if year in result["years"]:
+            # Same names as the report, which uses every source it can read
+            messages = get_direct_messages(cur, year, load_contacts())
+            streak = bool(get_streaks([m for m in messages if m.local.year == year]))
+        db.close()
+    if year is not None:
+        result["streak"] = streak
+    return result
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if "--check" in args:
+        args.remove("--check")
+        print(json.dumps(check_access(int(args[0]) if args else None)))
+        return
     streak_name = pop_streak_name(args)
     csv_export, csv_filename = pop_flag(args, "--csv")
     card_export, card_filename = pop_flag(args, "--card")
