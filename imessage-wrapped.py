@@ -3,6 +3,7 @@
 iMessage Wrapped — Your year in emoji and reactions
 
 Usage: python3 imessage-wrapped.py [year] [--csv [filename.csv]] [--card [filename.png]]
+       [--streak-name NAME]
 Default: Current year - 1
 
 Requires: Full Disk Access for Terminal
@@ -22,6 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import median
 from typing import NamedTuple
+from xml.sax.saxutils import escape
 
 def pop_flag(args, flag):
     """Remove a flag and its optional filename from args. Returns (present, filename)."""
@@ -33,6 +35,17 @@ def pop_flag(args, flag):
     if i < len(args) and not args[i].startswith("--") and not args[i].isdigit():
         return True, args.pop(i)
     return True, None
+
+
+def pop_streak_name(args):
+    """Remove --streak-name and its required value from args. Returns the name or None."""
+    if "--streak-name" not in args:
+        return None
+    i = args.index("--streak-name")
+    args.pop(i)
+    if i == len(args) or args[i].startswith("--") or not args[i].strip():
+        sys.exit("❌ --streak-name needs a name, e.g. --card --streak-name Mom")
+    return args.pop(i).strip()
 
 
 DB_PATH = Path.home() / "Library/Messages/chat.db"
@@ -478,7 +491,8 @@ def get_streaks(messages, limit=5):
 
 def build_card_svg(year, headline, stats, reactions):
     """
-    Build the shareable card. It must never include contact names.
+    Build the shareable card. It must never include names from Contacts or Messages,
+    only a name the user typed with --streak-name.
 
     headline is (number, caption), stats is [(label, value)], and reactions is
     [(emoji, count)]. Uses Arial because sips ignores bold for Helvetica.
@@ -495,7 +509,8 @@ def build_card_svg(year, headline, stats, reactions):
     number, caption = headline
     text(100, 140, 48, f"My iMessage Wrapped {year}", extra=bold)
     text(92, 390, 250, number, extra=bold)
-    text(100, 465, 42, caption)
+    # Shrink long captions to fit the card's width
+    text(100, 465, min(42, 42 * 42 // len(caption)), escape(caption))
     for i, (label, value) in enumerate(stats):
         y = 600 + i * 86
         text(100, y, 38, label, opacity=0.8)
@@ -548,8 +563,11 @@ def write_card(svg, year, filename=None):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    streak_name = pop_streak_name(args)
     csv_export, csv_filename = pop_flag(args, "--csv")
     card_export, card_filename = pop_flag(args, "--card")
+    if streak_name and not card_export:
+        sys.exit("❌ --streak-name only changes the card, so use it with --card")
     year = int(args[0]) if args else datetime.now().year - 1
 
     print(f"\n🎁 iMessage Wrapped {year}\n")
@@ -814,9 +832,11 @@ def main(argv=None):
     if card_export:
         busiest_month = max(range(12), key=lambda i: data.get(f"{i + 1:02d}", 0))
         if streaks:
-            headline = (streaks[0][1], "days in a row texting the same person")
+            headline = (streaks[0][1], f"days in a row texting {streak_name or 'the same person'}")
             stats = [("Messages", f"{total:,}")]
         else:
+            if streak_name:
+                print(f"\n⚠️  There's no streak in {year}, so --streak-name wasn't used.")
             headline = (f"{total:,}", "messages sent and received")
             stats = []
         stats += [

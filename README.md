@@ -41,12 +41,13 @@ python3 imessage-wrapped.py --csv                        # saves imessage-wrappe
 python3 imessage-wrapped.py 2024 --csv                   # specific year, default filename
 python3 imessage-wrapped.py 2024 --csv my-stats.csv      # specific year and filename
 
-# Make a shareable card (totals only, no contact names)
+# Make a shareable card (totals only, no names unless you add one)
 python3 imessage-wrapped.py --card                       # saves imessage-wrapped-<year>.png
 python3 imessage-wrapped.py 2024 --card my-year.png      # specific year and filename
+python3 imessage-wrapped.py --card --streak-name Mom     # say who your longest streak is with
 ```
 
-<img width="320" alt="Shareable card for 2025: 113 days in a row texting the same person, 35,216 messages" src="docs/images/card-2025.png" /> <img width="320" alt="Shareable card for 2026: 127 days in a row texting the same person, 35,872 messages" src="docs/images/card-2026.png" />
+<img width="320" alt="Shareable card for 2025: 113 days in a row texting Mom, 35,216 messages" src="docs/images/card-2025.png" /> <img width="320" alt="Shareable card for 2026: 127 days in a row texting Mom, 35,873 messages" src="docs/images/card-2026.png" />
 
 ## What You'll See
 
@@ -83,7 +84,7 @@ python3 imessage-wrapped.py 2024 --card my-year.png      # specific year and fil
 - 🔒 **100% local** — your data never leaves your machine
 - 📖 **Read-only** — the script can't modify your messages
 - 😀 **Message text is only read to count emoji** — it is never printed, saved or put on the card
-- 📇 **CSV exports contain contact and group names** — the card doesn't
+- 📇 **CSV exports contain contact and group names** — the card doesn't, unless you type a name with `--streak-name`
 - 🚫 **No dependencies** — just Python's standard library
 
 ## How It Works
