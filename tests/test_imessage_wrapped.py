@@ -516,5 +516,59 @@ class EmojiTest(ReportTest):
             self.assertNotIn(secret, output)
 
 
+class HtmlReportTest(ReportTest):
+    def page(self, *args):
+        path = self.dir / "report.html"
+        self.run_report("2025", "--html", str(path), *args)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        return path.read_text(encoding="utf-8")
+
+    def add_messages(self):
+        self.contacts(("Ann", "<script>alert(1)</script>", [ANN], []))
+        chat = self.messages.chat(ANN)
+        for day in (1, 2, 3):
+            self.messages.message(chat, datetime(2025, 5, day, 9), text="secret-phrase 🎉", sent=True)
+            self.messages.message(chat, datetime(2025, 5, day, 10), service="SMS")
+        self.messages.message(chat, datetime(2025, 5, 3, 11), sent=True, kind=2000)
+        group = self.messages.chat(ANN, BOB, name="Team & <b>friends</b>")
+        self.messages.message(group, datetime(2025, 5, 4, 9))
+
+    def test_page_has_every_section_and_no_message_text(self):
+        self.add_messages()
+        page = self.page()
+        for title in ("Messages by month", "When you text", "Most texted", "Busiest groups",
+                      "Longest streaks", "Blue and green bubbles", "Who texts first",
+                      "Your most-used emoji", "Top reactions", "Your reaction style",
+                      "Top green bubble contacts", "Most texted by month"):
+            self.assertIn(f"<h2>{title}", page)
+        self.assertNotIn("secret-phrase", page)
+
+    def test_names_are_escaped(self):
+        self.add_messages()
+        page = self.page("--streak-name", "<i>Mom</i>")
+        self.assertIn("Team &amp; &lt;b&gt;friends&lt;/b&gt;", page)
+        self.assertIn("texting &lt;i&gt;Mom&lt;/i&gt;", page)
+        for raw in ("<script>alert", "<b>friends", "<i>Mom"):
+            self.assertNotIn(raw, page)
+
+    def test_page_loads_nothing_from_the_internet(self):
+        self.add_messages()
+        page = self.page()
+        self.assertIn("default-src 'none'", page)
+        self.assertNotRegex(page, r"""(src|href)=|url\((?!#bg\))|@import""")
+
+    def test_page_with_only_received_messages(self):
+        self.messages.message(self.messages.chat(SHORT_CODE), datetime(2025, 5, 1, 9))
+        page = self.page()
+        self.assertNotIn("When you text", page)
+        self.assertNotIn("Who texts first", page)
+        self.assertNotIn("from 2024", page)
+
+    def test_year_after_html_flag_is_not_a_filename(self):
+        args = ["--html", "2024"]
+        self.assertEqual(self.script.pop_flag(args, "--html"), (True, None))
+        self.assertEqual(args, ["2024"])
+
+
 if __name__ == "__main__":
     unittest.main()

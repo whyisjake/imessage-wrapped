@@ -45,7 +45,13 @@ python3 imessage-wrapped.py 2024 --csv my-stats.csv      # specific year and fil
 python3 imessage-wrapped.py --card                       # saves imessage-wrapped-<year>.png
 python3 imessage-wrapped.py 2024 --card my-year.png      # specific year and filename
 python3 imessage-wrapped.py --card --streak-name Mom     # say who your longest streak is with
+
+# Make a report page with charts, to open in your browser
+python3 imessage-wrapped.py --html                       # saves imessage-wrapped-<year>.html
+python3 imessage-wrapped.py 2024 --html my-year.html     # specific year and filename
 ```
+
+<img width="640" alt="Report page with the card, totals, and charts of messages by month and by hour. The people and numbers are made up." src="docs/images/report-page.png" />
 
 <img width="320" alt="Shareable card for 2025: 113 days in a row texting Mom, 35,216 messages" src="docs/images/card-2025.png" /> <img width="320" alt="Shareable card for 2026: 127 days in a row texting Mom, 35,873 messages" src="docs/images/card-2026.png" />
 
@@ -67,6 +73,7 @@ python3 imessage-wrapped.py --card --streak-name Mom     # say who your longest 
 - **Top 10 busiest groups** — your most active group chats
 - **Top 10 most texted** — your most frequent one-on-one contacts over the year (with names from Contacts if available)
 - **Top 10 by month** — see how your top contacts change each month (with names from Contacts if available)
+- **Report page** — everything here as charts and tables in your browser, with `--html`
 - **Shareable card** — your headline numbers as an image, with `--card`
 
 ### How things are counted
@@ -84,7 +91,8 @@ python3 imessage-wrapped.py --card --streak-name Mom     # say who your longest 
 - 🔒 **100% local** — your data never leaves your machine
 - 📖 **Read-only** — the script can't modify your messages
 - 😀 **Message text is only read to count emoji** — it is never printed, saved or put on the card
-- 📇 **CSV exports contain contact and group names** — the card doesn't, unless you type a name with `--streak-name`
+- 🌐 **The report page stays on your Mac** — it's a single file that can't load or send anything over the internet
+- 📇 **CSV exports and report pages contain contact and group names** — the card doesn't, unless you type a name with `--streak-name`
 - 🚫 **No dependencies** — just Python's standard library
 
 ## How It Works
