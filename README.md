@@ -46,6 +46,8 @@ python3 imessage-wrapped.py --card                       # saves imessage-wrappe
 python3 imessage-wrapped.py 2024 --card my-year.png      # specific year and filename
 ```
 
+<img width="320" alt="Shareable card for 2025: 113 days in a row texting the same person, 35,216 messages" src="docs/images/card-2025.png" /> <img width="320" alt="Shareable card for 2026: 127 days in a row texting the same person, 35,872 messages" src="docs/images/card-2026.png" />
+
 ## What You'll See
 
 - **Total messages** sent and received
@@ -121,5 +123,7 @@ MIT — do whatever you want with it.
 ## Author
 
 [Jake Spurlock](https://jakespurlock.com) — I built this in 30 minutes after my daughter said "I bet Dad could write this."
+
+Thanks to [@joemcgill](https://github.com/joemcgill) for pushing on it.
 
 Blog post: [I Built My Own iMessage Wrapped](https://jakespurlock.com/2026/02/i-built-my-own-imessage-wrapped-and-so-can-you/)
