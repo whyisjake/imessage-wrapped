@@ -25,3 +25,6 @@ imessage-wrapped-*.csv
 imessage-wrapped-*.html
 imessage-wrapped-*.png
 imessage-wrapped-*.svg
+
+# Mac app build output
+mac/build/
