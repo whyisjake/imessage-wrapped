@@ -19,3 +19,8 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+
+# Exports (CSVs contain contact names)
+imessage-wrapped-*.csv
+imessage-wrapped-*.png
+imessage-wrapped-*.svg
