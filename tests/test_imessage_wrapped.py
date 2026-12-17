@@ -1,6 +1,7 @@
 import contextlib
 import csv
 import io
+import json
 import os
 import subprocess
 import sys
@@ -568,6 +569,89 @@ class HtmlReportTest(ReportTest):
         args = ["--html", "2024"]
         self.assertEqual(self.script.pop_flag(args, "--html"), (True, None))
         self.assertEqual(args, ["2024"])
+
+
+class CheckTest(ReportTest):
+    """--check tells the Mac app what it can read and which years have messages."""
+
+    def setUp(self):
+        super().setUp()
+        # Messages and Contacts are in separate folders, as they are on a Mac
+        self.messages.db.close()
+        self.folders = {}
+        for name in ("Messages", "AddressBook"):
+            self.folders[name] = self.dir / name
+            self.folders[name].mkdir()
+            self.addCleanup(self.folders[name].chmod, 0o700)
+        self.script.DB_PATH = self.folders["Messages"] / "chat.db"
+        self.script.CONTACTS_DB_PATH = self.folders["AddressBook"] / "AddressBook-v22.abcddb"
+        self.messages = MessageDB(self.script.DB_PATH)
+
+    def check(self, *args):
+        return json.loads(self.run_report("--check", *args))
+
+    def add_years(self):
+        self.contacts(("Ann", "Example", [ANN], []))
+        chat = self.messages.chat(ANN)
+        self.messages.message(chat, datetime(2024, 5, 1, 9), text="secret-phrase")
+        for day in (1, 2):
+            self.messages.message(chat, datetime(2025, 5, day, 9), sent=True)
+            self.messages.message(chat, datetime(2025, 5, day, 10))
+
+    def test_years_and_access(self):
+        self.add_years()
+        self.assertEqual(self.check(), {"messages": "ok", "contacts": "ok", "years": [2024, 2025]})
+
+    def test_streak_for_a_year(self):
+        self.add_years()
+        self.assertIs(self.check("2025")["streak"], True)
+        self.assertIs(self.check("2024")["streak"], False)
+
+    def test_output_has_no_personal_details(self):
+        self.add_years()
+        output = self.run_report("--check", "2025")
+        for private in ("Ann", "Example", ANN, "secret-phrase"):
+            self.assertNotIn(private, output)
+
+    def test_missing_messages(self):
+        self.script.DB_PATH.unlink()
+        self.assertEqual(self.check("2025"), {
+            "messages": "missing", "contacts": "missing", "years": [], "streak": False})
+        self.script.DB_PATH.parent.rmdir()
+        self.assertEqual(self.check()["messages"], "missing")
+        self.folders["Messages"].mkdir()
+
+    def test_unreadable_messages_file_is_denied(self):
+        self.add_years()
+        self.script.DB_PATH.chmod(0)
+        self.assertEqual(self.check()["messages"], "denied")
+
+    def test_unreadable_messages_folder_is_denied(self):
+        self.add_years()
+        self.messages.db.commit()
+        self.folders["Messages"].chmod(0)
+        self.assertEqual(self.check()["messages"], "denied")
+
+    def test_unreadable_contacts_folder_is_denied(self):
+        self.add_years()
+        self.folders["AddressBook"].chmod(0)
+        self.assertEqual(self.check("2025"), {
+            "messages": "ok", "contacts": "denied", "years": [2024, 2025], "streak": True})
+
+    def test_contacts_only_in_a_synced_source(self):
+        source = self.folders["AddressBook"] / "Sources" / "ABC"
+        source.mkdir(parents=True)
+        build_contacts(source / "AddressBook-v22.abcddb", [])
+        self.assertEqual(self.check()["contacts"], "ok")
+
+    def test_no_messages(self):
+        self.assertEqual(self.check()["messages"], "ok")
+        self.assertEqual(self.check()["years"], [])
+
+    def test_year_with_only_messages_to_yourself_is_left_out(self):
+        self.add_years()
+        self.messages.message(self.messages.chat(BOB), datetime(2023, 5, 1, 9), to=BOB)
+        self.assertEqual(self.check()["years"], [2024, 2025])
 
 
 if __name__ == "__main__":
