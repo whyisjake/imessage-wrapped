@@ -204,5 +204,203 @@ class AccuracyTest(ReportTest):
         self.assertEqual(self.section("Top Contacts"), {ANN: "1"})
 
 
+class YearOverYearTest(ReportTest):
+    def send(self, count, start):
+        chat = self.messages.chat(ANN)
+        for i in range(count):
+            self.messages.message(chat, start + timedelta(minutes=i))
+
+    def test_percentage_change_and_zero_before(self):
+        self.send(100, datetime(2024, 1, 5, 9))
+        self.send(150, datetime(2025, 1, 5, 9))
+        chat = self.messages.chat(BOB)
+        self.messages.message(chat, datetime(2025, 2, 1, 9), sent=True)
+        change = self.section("Change from 2024")
+        self.assertEqual(change["Total"], "+51%")
+        self.assertEqual(change["Received"], "+50%")
+        self.assertEqual(change["Sent"], "+1")
+        self.assertEqual(change["Reactions given"], "0")
+        self.assertNotIn("partial", self.run_report())
+
+    def test_no_previous_year_leaves_section_out(self):
+        self.send(3, datetime(2025, 1, 5, 9))
+        self.assertEqual(self.section("Change from 2024"), {})
+        self.assertNotIn("Compared with", self.run_report())
+
+    def test_year_in_progress_compares_same_dates(self):
+        self.send(10, datetime(2024, 3, 1, 9))
+        self.send(90, datetime(2024, 9, 1, 9))
+        self.send(20, datetime(2025, 3, 1, 9))
+        clock = mock.Mock(wraps=datetime)
+        clock.now.return_value = datetime(2025, 6, 1, 12)
+        with mock.patch.object(self.script, "datetime", clock):
+            self.assertIn("same dates", self.run_report())
+            self.assertEqual(self.section("Change from 2024")["Total"], "+100%")
+
+    def test_partial_previous_year_is_labeled(self):
+        self.send(10, datetime(2024, 6, 3, 9))
+        self.send(10, datetime(2025, 6, 3, 9))
+        self.assertIn("partial: 2024 messages start Jun 03", self.run_report())
+
+
+class GroupTest(ReportTest):
+    def test_named_group_counts_each_message_once(self):
+        chat = self.messages.chat(ANN, BOB, "+15035550003", name="Team")
+        for i in range(4):
+            self.messages.message(chat, datetime(2025, 5, 1, 9, i), sent=i == 0)
+        self.assertEqual(self.section("Top Groups"), {"Team": "4"})
+
+    def test_unnamed_group_shows_three_members(self):
+        self.contacts(("Ann", "Example", [ANN], []))
+        chat = self.messages.chat(ANN, *[f"+1503555010{i}" for i in range(4)])
+        self.messages.message(chat, datetime(2025, 5, 1, 9))
+        self.assertEqual(self.section("Top Groups"), {"+15035550100, +15035550101, +15035550102 +2": "1"})
+
+    def test_split_group_merges(self):
+        for name in ("Old name", "New name"):
+            chat = self.messages.chat(ANN, BOB, name=name, group_id="G1")
+            self.messages.message(chat, datetime(2025, 5, 1, 9))
+        self.assertEqual(self.section("Top Groups"), {"New name": "2"})
+
+    def test_database_without_group_ids(self):
+        self.messages.db.close()
+        self.script.DB_PATH = self.dir / "old.db"
+        self.messages = MessageDB(self.script.DB_PATH, group_ids=False)
+        self.messages.message(self.messages.chat(ANN, BOB, name="Team"), datetime(2025, 5, 1, 9))
+        self.assertEqual(self.section("Top Groups"), {"Team": "1"})
+
+    def test_no_groups_leaves_section_out(self):
+        self.messages.message(self.messages.chat(ANN), datetime(2025, 5, 1, 9))
+        self.assertNotIn("Busiest Groups", self.run_report())
+
+
+class ConversationTest(ReportTest):
+    def setUp(self):
+        super().setUp()
+        self.ann = self.messages.chat(ANN)
+
+    def talk(self, *turns, chat=None):
+        """turns are (datetime, sent)."""
+        for when, sent in turns:
+            self.messages.message(chat or self.ann, when, sent=sent)
+
+    def replies(self):
+        return self.section("Median Reply Time (within 8 hours)")
+
+    def starts(self):
+        return self.section("Conversations Started (after 8 quiet hours)")
+
+    def test_replies_and_starts(self):
+        day = datetime(2025, 5, 1)
+        self.talk((day.replace(hour=9), False), (day.replace(hour=9, minute=10), True),
+                  (day.replace(hour=21), True))
+        self.assertEqual(self.replies(), {"Overall - You": "10 min", f"{ANN} - You": "10 min"})
+        self.assertEqual(self.starts(), {
+            "Overall - You": "1", "Overall - Them": "1", f"{ANN} - You": "1", f"{ANN} - Them": "1"})
+
+    def test_reply_is_timed_from_their_last_message(self):
+        day = datetime(2025, 5, 1, 9)
+        self.talk((day, False), (day + timedelta(minutes=5), False),
+                  (day + timedelta(minutes=20), False), (day + timedelta(minutes=23), True))
+        self.assertEqual(self.replies()["Overall - You"], "3 min")
+
+    def test_eight_hour_boundary(self):
+        day = datetime(2025, 5, 1, 9)
+        self.talk((day, False), (day + timedelta(hours=7, minutes=59), True))
+        self.assertEqual(self.replies()["Overall - You"], "7 hr 59 min")
+        self.assertEqual(self.starts()["Overall - You"], "0")
+        bob = self.messages.chat(BOB)
+        self.talk((day, False), (day + timedelta(hours=8), True), chat=bob)
+        self.assertEqual(self.starts()[f"{BOB} - You"], "1")
+        self.assertNotIn(f"{BOB} - You", self.replies())
+
+    def test_conversation_across_new_year_adds_no_start(self):
+        self.talk((datetime(2024, 12, 31, 23, 55), False), (datetime(2025, 1, 1, 0, 5), True),
+                  (datetime(2025, 1, 1, 0, 6), False))
+        self.assertEqual(self.starts()["Overall - You"], "0")
+        self.assertEqual(self.starts()["Overall - Them"], "0")
+        self.assertEqual(self.replies()["Overall - You"], "10 min")
+        self.assertEqual(self.section("Top Contacts"), {ANN: "2"})
+
+    def test_one_way_senders_add_no_starts(self):
+        day = datetime(2025, 5, 1, 9)
+        self.talk((day, False), (day + timedelta(minutes=1), True))
+        alerts = self.messages.chat(SHORT_CODE)
+        self.talk(*[(day + timedelta(days=i), False) for i in range(20)], chat=alerts)
+        self.assertEqual(self.starts()["Overall - Them"], "1")
+        self.assertIn("within 8 hours", self.run_report())
+        self.assertIn("8+ quiet hours", self.run_report())
+
+    def test_phone_and_email_form_one_timeline(self):
+        self.contacts(("Ann", "Example", [ANN], ["ann@example.com"]))
+        email = self.messages.chat("ann@example.com")
+        day = datetime(2025, 5, 1, 9)
+        self.talk((day, False))
+        self.talk((day + timedelta(minutes=4), True), chat=email)
+        self.assertEqual(self.replies()["Ann Example - You"], "4 min")
+
+
+def typedstream(text, length=None):
+    """A minimal attributedBody in the layout Messages uses."""
+    data = text.encode("utf-8")
+    size = len(data) if length is None else length
+    if size < 0x80:
+        prefix = bytes([size])
+    elif size < 0x10000:
+        prefix = b"\x81" + size.to_bytes(2, "little")
+    else:
+        prefix = b"\x82" + size.to_bytes(4, "little")
+    return (b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00"
+            b"\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+"
+            + prefix + data + b"\x86\x84\x02iI")
+
+
+class EmojiTest(ReportTest):
+    def send(self, text=None, body=None, sent=True):
+        chat = self.messages.chat(ANN)
+        self.messages.message(chat, datetime(2025, 5, 1, 9), sent=sent, text=text, body=body)
+
+    def test_body_lengths(self):
+        for size in (0, 1, 127, 128, 70_000):
+            self.assertEqual(self.script.decode_body(typedstream("a" * size)), "a" * size)
+
+    def test_bad_bodies_are_rejected(self):
+        for body in (b"", b"nothing here", typedstream("short", length=90),
+                     typedstream("hello")[:-12], b"NSString\x01\x94\x84\x01+\x02\xff\xfe"):
+            self.assertIsNone(self.script.decode_body(body), body)
+
+    def test_text_first_then_body(self):
+        self.send(text="🎉", body=typedstream("🫡"))
+        self.send(body=typedstream("🔥🔥"))
+        self.send(text="", body=typedstream("🔥"))
+        self.assertEqual(self.section("Top Emoji"), {"🔥": "3", "🎉": "1"})
+
+    def test_unreadable_messages_are_reported(self):
+        self.send(text="🎉")
+        self.send(body=b"garbage")
+        self.assertIn("1 message couldn't be read", self.run_report())
+        self.assertEqual(self.section("Emoji Messages Skipped"), {"Count": "1"})
+
+    def test_emoji_sequences(self):
+        find = self.script.find_emoji
+        self.assertEqual(find("👩‍👩‍👧 🇺🇸 1️⃣ 👍🏽 👍 ❤️ ☝🏽 ❤️‍🔥 🏴󠁧󠁢󠁥󠁮󠁧󠁿"),
+                         ["👩‍👩‍👧", "🇺🇸", "1️⃣", "👍", "👍", "❤️", "☝️", "❤️‍🔥", "🏴󠁧󠁢󠁥󠁮󠁧󠁿"])
+        self.assertEqual(find("Call 503-555 #1 * © ® ™ → done"), [])
+
+    def test_received_emoji_are_not_counted(self):
+        self.send(text="🎉", sent=False)
+        self.assertEqual(self.section("Top Emoji"), {})
+
+    def test_message_text_is_never_output(self):
+        secret = "zanzibar-passphrase"
+        self.send(text=f"{secret} 🎉")
+        self.send(body=typedstream(f"{secret} 🎉"))
+        card, table = self.dir / "c.svg", self.dir / "c.csv"
+        out = self.run_report("2025", "--csv", str(table), "--card", str(card))
+        self.assertIn("🎉  2", out)
+        for output in (out, card.read_text(encoding="utf-8"), table.read_text(encoding="utf-8")):
+            self.assertNotIn(secret, output)
+
+
 if __name__ == "__main__":
     unittest.main()

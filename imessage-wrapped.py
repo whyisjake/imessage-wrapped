@@ -11,6 +11,7 @@ Requires: Full Disk Access for Terminal
 
 import csv
 import glob
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -19,6 +20,7 @@ import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
+from statistics import median
 from typing import NamedTuple
 
 def pop_flag(args, flag):
@@ -45,8 +47,12 @@ LOCAL_TIME = f"datetime(date/1000000000 + {APPLE_EPOCH_OFFSET}, 'unixepoch', 'lo
 # Codes 2000-2007 add a reaction. 3000-3007 record that one was removed.
 IS_REACTION = "associated_message_type BETWEEN 2000 AND 2007"
 
-# chat.style for one-on-one chats
+# chat.style values
+GROUP_CHAT = 43
 DIRECT_CHAT = 45
+
+# A quiet gap this long starts a new conversation
+CONVERSATION_GAP = timedelta(hours=8)
 
 GREEN_SERVICES = ("SMS", "RCS")
 
@@ -59,6 +65,32 @@ TEXTING_STYLES = [
     ("🌆 Evening texter", range(17, 22)),
     ("🦉 Night owl", [22, 23, 0, 1, 2, 3, 4]),
 ]
+
+def _emoji_pattern():
+    """Match whole emoji, including flags, keycaps, skin tones and joined sequences."""
+    tone = "[\U0001F3FB-\U0001F3FF]"
+    # Shown as emoji by default
+    picture = (
+        f"(?!{tone})[\u231A\u231B\u23E9-\u23EC\u23F0\u23F3\u25FD\u25FE\u2614\u2615\u2648-\u2653"
+        "\u267F\u2693\u26A1\u26AA\u26AB\u26BD\u26BE\u26C4\u26C5\u26CE\u26D4\u26EA\u26F2\u26F3"
+        "\u26F5\u26FA\u26FD\u2705\u270A\u270B\u2728\u274C\u274E\u2753-\u2755\u2757\u2795-\u2797"
+        "\u27B0\u27BF\u2B1B\u2B1C\u2B50\u2B55\U0001F004\U0001F0CF\U0001F18E\U0001F191-\U0001F19A"
+        "\U0001F201\U0001F21A\U0001F22F\U0001F232-\U0001F236\U0001F238-\U0001F23A\U0001F250\U0001F251"
+        "\U0001F300-\U0001F64F\U0001F680-\U0001F6FF\U0001F7E0-\U0001F7F0\U0001F90C-\U0001F9FF"
+        "\U0001FA70-\U0001FAFF]"
+    )
+    # Plain symbols that become emoji only with a variation selector or skin tone
+    symbol = "[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2190-\u2BFF\u3030\u303D\u3297\u3299]"
+    single = f"(?:{picture}\uFE0F?{tone}?|{symbol}(?:\uFE0F{tone}?|{tone}))"
+    joined = f"(?:\u200D(?:{picture}|{symbol})\uFE0F?{tone}?)*"
+    flag = "[\U0001F1E6-\U0001F1FF]{2}"
+    region_flag = "\U0001F3F4[\U000E0020-\U000E007F]+"
+    keycap = "[0-9#*]\uFE0F?\u20E3"
+    return re.compile(f"{region_flag}|{flag}|{keycap}|{single}{joined}")
+
+
+EMOJI = _emoji_pattern()
+SKIN_TONE = re.compile("[\U0001F3FB-\U0001F3FF]")
 
 # Tapback type mapping
 TAPBACKS = {
@@ -83,12 +115,15 @@ def get_db():
         print("Grant Full Disk Access to your terminal in System Settings.")
         sys.exit(1)
 
+def period_filter(start, end):
+    """SQL condition for messages from start up to, but not including, end (local time)."""
+    return f"{LOCAL_TIME} >= '{start}' AND {LOCAL_TIME} < '{end}'"
+
+
 def date_filter(year):
-    """SQL WHERE clause for filtering by year."""
-    return f"""
-        {LOCAL_TIME} >= '{year}-01-01'
-        AND {LOCAL_TIME} < '{year + 1}-01-01'
-    """
+    """SQL condition for messages in a year."""
+    return period_filter(f"{year}-01-01", f"{year + 1}-01-01")
+
 
 def phone_key(number):
     """
@@ -140,27 +175,193 @@ class DirectMessage(NamedTuple):
     sent: bool
     local: datetime
     service: str
+    elapsed: timedelta  # Time since Apple's epoch, so clock changes don't affect gaps
 
 
 def get_direct_messages(cur, year, contacts):
-    """One-on-one messages for the year in time order, each counted once."""
+    """
+    One-on-one messages in time order, each counted once. Starts one conversation
+    gap before the year, so January 1 can tell a reply from a new conversation.
+    """
+    start = datetime(year, 1, 1) - CONVERSATION_GAP
     cur.execute(f"""
-        SELECT m.ROWID, h.id, m.is_from_me, {LOCAL_TIME}, m.service
+        SELECT m.ROWID, h.id, m.is_from_me, {LOCAL_TIME}, m.service, m.date
         FROM message m
         JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
         JOIN chat c ON cmj.chat_id = c.ROWID
         JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
         JOIN handle h ON chj.handle_id = h.ROWID
-        WHERE {date_filter(year)} AND m.associated_message_type = 0 AND c.style = {DIRECT_CHAT}
+        WHERE {period_filter(start, f"{year + 1}-01-01")}
+        AND m.associated_message_type = 0 AND c.style = {DIRECT_CHAT}
         ORDER BY m.date, m.ROWID
     """)
     messages = {}
-    for row_id, address, sent, local, service in cur.fetchall():
+    for row_id, address, sent, local, service, date in cur.fetchall():
         if row_id not in messages:
             messages[row_id] = DirectMessage(
                 get_contact_name(address, contacts), bool(sent),
-                datetime.fromisoformat(local), service)
+                datetime.fromisoformat(local), service, timedelta(microseconds=date // 1000))
     return list(messages.values())
+
+
+def get_totals(cur, start, end):
+    """Headline counts for a period, in display order."""
+    cur.execute(f"""
+        SELECT
+            COUNT(CASE WHEN associated_message_type = 0 THEN 1 END),
+            COUNT(CASE WHEN associated_message_type = 0 AND is_from_me = 1 THEN 1 END),
+            COUNT(CASE WHEN associated_message_type = 0 AND is_from_me = 0 THEN 1 END),
+            COUNT(CASE WHEN {IS_REACTION} AND is_from_me = 1 THEN 1 END),
+            COUNT(CASE WHEN {IS_REACTION} AND is_from_me = 0 THEN 1 END)
+        FROM message
+        WHERE {period_filter(start, end)}
+    """)
+    return cur.fetchone()
+
+
+def format_change(current, previous):
+    """Percentage change, or the plain difference when there was nothing before."""
+    if previous:
+        return f"{100 * (current - previous) / previous:+.0f}%"
+    return f"{current:+,}" if current else "0"
+
+
+def get_groups(cur, year, contacts, limit=10):
+    """Busiest group chats: [(name, message count)]."""
+    columns = {row[1] for row in cur.execute("PRAGMA table_info(chat)")}
+    # Messages can split one group over several chats that share this ID
+    group_id = "NULLIF(c.original_group_id, '')" if "original_group_id" in columns else "NULL"
+    cur.execute(f"""
+        SELECT DISTINCT c.ROWID, COALESCE({group_id}, c.ROWID), c.display_name, m.ROWID
+        FROM message m
+        JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+        JOIN chat c ON cmj.chat_id = c.ROWID
+        WHERE {date_filter(year)} AND m.associated_message_type = 0 AND c.style = {GROUP_CHAT}
+        ORDER BY c.ROWID
+    """)
+    messages, names, chats = defaultdict(set), {}, defaultdict(set)
+    for chat_id, group, name, message_id in cur.fetchall():
+        messages[group].add(message_id)
+        chats[group].add(chat_id)
+        if name:
+            names[group] = name  # Later chats replace earlier names
+    busiest = sorted(messages, key=lambda group: -len(messages[group]))[:limit]
+    return [(names.get(group) or describe_members(cur, chats[group], contacts), len(messages[group]))
+            for group in busiest]
+
+
+def describe_members(cur, chat_ids, contacts):
+    """Name an unnamed group after its members, e.g. "Ann, Bob, Cy +2"."""
+    cur.execute(f"""
+        SELECT h.id FROM chat_handle_join chj JOIN handle h ON chj.handle_id = h.ROWID
+        WHERE chj.chat_id IN ({",".join(map(str, chat_ids))})
+    """)
+    members = sorted({get_contact_name(address, contacts) for (address,) in cur.fetchall()})
+    extra = f" +{len(members) - 3}" if len(members) > 3 else ""
+    return ", ".join(members[:3]) + extra if members else "Unnamed group"
+
+
+class Conversations:
+    """Conversation starts and reply times with one person, keyed by whether you sent them."""
+
+    def __init__(self):
+        self.starts = {True: 0, False: 0}
+        self.replies = {True: [], False: []}
+
+
+def get_conversations(messages, year):
+    """
+    Conversations per person, for people you exchanged messages with in the year.
+    Leaving out one-way senders keeps login codes and alerts from counting as starts.
+    """
+    people, sides, previous = defaultdict(Conversations), defaultdict(set), {}
+    for message in messages:
+        last = previous.get(message.person)
+        previous[message.person] = message
+        if message.local.year != year:
+            continue
+        person = people[message.person]
+        sides[message.person].add(message.sent)
+        if last is None or message.elapsed - last.elapsed >= CONVERSATION_GAP:
+            person.starts[message.sent] += 1
+        elif message.sent != last.sent:
+            person.replies[message.sent].append(message.elapsed - last.elapsed)
+    return {name: person for name, person in people.items() if len(sides[name]) == 2}
+
+
+def combine_conversations(people):
+    overall = Conversations()
+    for person in people:
+        for sent in (True, False):
+            overall.starts[sent] += person.starts[sent]
+            overall.replies[sent] += person.replies[sent]
+    return overall
+
+
+def format_duration(duration):
+    seconds = round(duration.total_seconds())
+    if seconds < 60:
+        return f"{seconds} sec"
+    hours, minutes = divmod(round(seconds / 60), 60)
+    return f"{hours} hr {minutes} min" if hours else f"{minutes} min"
+
+
+def decode_body(body):
+    """
+    Read the plain text from an attributedBody blob, or None if it can't be read.
+    Recent macOS versions leave the text column empty and store an archived
+    NSAttributedString, where the text follows "NSString", a "+" and its length.
+    """
+    marker = body.find(b"NSString")
+    plus = body.find(b"+", marker, marker + 20) if marker >= 0 else -1
+    if plus < 0 or plus + 1 >= len(body):
+        return None
+    start, size = plus + 2, body[plus + 1]
+    if size in (0x81, 0x82):
+        width = 2 if size == 0x81 else 4
+        size = int.from_bytes(body[start:start + width], "little")
+        start += width
+    elif size > 0x82:
+        return None
+    data = body[start:start + size]
+    if len(data) < size:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def find_emoji(text):
+    """Every emoji in the text, with skin tones removed."""
+    found = []
+    for emoji in EMOJI.findall(text):
+        emoji = SKIN_TONE.sub("", emoji)
+        # Symbols such as ☝ need the selector back to show as emoji
+        found.append(emoji + "\uFE0F" if len(emoji) == 1 and emoji < "\u3300" and not EMOJI.match(emoji) else emoji)
+    return found
+
+
+def get_top_emoji(cur, year, limit=10):
+    """
+    Emoji in messages you sent: ([(emoji, count)], messages that couldn't be read).
+    Only counts leave this function. Message text must never be printed or saved.
+    """
+    cur.execute(f"""
+        SELECT text, attributedBody FROM message
+        WHERE {date_filter(year)} AND associated_message_type = 0 AND is_from_me = 1
+    """)
+    counts, shown, skipped = Counter(), {}, 0
+    for text, body in cur:
+        if not text and body:
+            text = decode_body(body)
+            if text is None:
+                skipped += 1
+        for emoji in find_emoji(text or ""):
+            key = emoji.replace("\uFE0F", "")
+            shown.setdefault(key, emoji)
+            counts[key] += 1
+    return [(shown[key], cnt) for key, cnt in counts.most_common(limit)], skipped
 
 
 def write_csv(csv_rows, year, filename=None):
@@ -309,18 +510,13 @@ def main(argv=None):
     cur = db.cursor()
 
     csv_rows = []
-    direct = get_direct_messages(cur, year, load_contacts())
+    contacts = load_contacts()
+    timeline = get_direct_messages(cur, year, contacts)
+    direct = [m for m in timeline if m.local.year == year]
 
     # --- Message counts ---
-    cur.execute(f"""
-        SELECT
-            COUNT(*) as total,
-            SUM(CASE WHEN is_from_me = 1 THEN 1 ELSE 0 END) as sent,
-            SUM(CASE WHEN is_from_me = 0 THEN 1 ELSE 0 END) as received
-        FROM message
-        WHERE {date_filter(year)} AND associated_message_type = 0
-    """)
-    total, sent, received = cur.fetchone()
+    totals = get_totals(cur, f"{year}-01-01", f"{year + 1}-01-01")
+    total, sent, received, given, got = totals
 
     if total == 0:
         print(f"No messages found for {year}.")
@@ -339,17 +535,6 @@ def main(argv=None):
     ]
 
     # --- Reaction counts ---
-    cur.execute(f"""
-        SELECT
-            SUM(CASE WHEN is_from_me = 1 THEN 1 ELSE 0 END) as given,
-            SUM(CASE WHEN is_from_me = 0 THEN 1 ELSE 0 END) as received
-        FROM message
-        WHERE {date_filter(year)} AND {IS_REACTION}
-    """)
-    given, got = cur.fetchone()
-    given = given or 0
-    got = got or 0
-
     print(f"\n💬 Reactions")
     print(f"   Given:    {given:,}")
     print(f"   Received: {got:,}")
@@ -357,6 +542,24 @@ def main(argv=None):
         ("Reactions", "Given", given),
         ("Reactions", "Received", got),
     ]
+
+    # --- Change from the previous year ---
+    last_year, now = year - 1, datetime.now()
+    in_progress = year == now.year
+    end = f"{last_year}-{now:%m-%d %H:%M:%S}" if in_progress else f"{year}-01-01"
+    previous = get_totals(cur, f"{last_year}-01-01", end)
+    if previous[0]:
+        cur.execute(f"SELECT MIN({LOCAL_TIME}) FROM message WHERE {date_filter(last_year)}")
+        first = datetime.fromisoformat(cur.fetchone()[0])
+        notes = ["same dates"] if in_progress else []
+        if first.month > 1:
+            notes.append(f"partial: {last_year} messages start {first:%b %d}")
+        print(f"\n📊 Compared with {last_year}" + (f" ({', '.join(notes)})" if notes else ""))
+        for label, current, before in zip(
+                ["Total", "Sent", "Received", "Reactions given"], totals, previous):
+            change = format_change(current, before)
+            print(f"   {label + ':':<17}{change}")
+            csv_rows.append((f"Change from {last_year}", label, change))
 
     # --- Your tapback style (given) ---
     print(f"\n🏆 Your Reaction Style")
@@ -438,6 +641,38 @@ def main(argv=None):
             csv_rows.append(("Streaks (days)", name, length))
             csv_rows.append(("Streak Dates", name, f"{first} to {last}"))
 
+    # --- Conversations ---
+    people = get_conversations(timeline, year)
+    if people:
+        closest = [name for name, _ in Counter(m.person for m in direct).most_common() if name in people]
+        rows = [("Overall", combine_conversations(people.values()))]
+        rows += [(name, people[name]) for name in closest[:5]]
+        print(f"\n👋 Who Texts First (first message after 8+ quiet hours)")
+        for name, person in rows:
+            print(f"   {name}:  you {person.starts[True]:,}, them {person.starts[False]:,}")
+            for side, sent_by_me in (("You", True), ("Them", False)):
+                csv_rows.append(("Conversations Started (after 8 quiet hours)",
+                                 f"{name} - {side}", person.starts[sent_by_me]))
+        print(f"\n⚡ Median Reply Time (replies within 8 hours)")
+        for name, person in rows:
+            times = {side: format_duration(median(person.replies[sent_by_me]))
+                     for side, sent_by_me in (("You", True), ("Them", False))
+                     if person.replies[sent_by_me]}
+            print(f"   {name}:  you {times.get('You', '—')}, them {times.get('Them', '—')}")
+            for side, duration in times.items():
+                csv_rows.append(("Median Reply Time (within 8 hours)", f"{name} - {side}", duration))
+
+    # --- Emoji in sent messages ---
+    top_emoji, skipped = get_top_emoji(cur, year)
+    if top_emoji or skipped:
+        print(f"\n😀 Your Most-Used Emoji (in messages)")
+        for emoji, cnt in top_emoji:
+            print(f"   {emoji}  {cnt:,}")
+            csv_rows.append(("Top Emoji", emoji, cnt))
+        if skipped:
+            print(f"   ({skipped:,} message{'s' if skipped != 1 else ''} couldn't be read)")
+            csv_rows.append(("Emoji Messages Skipped", "Count", skipped))
+
     # --- Top reactions overall ---
     print(f"\n🌟 Top Reactions (All)")
     cur.execute(f"""
@@ -490,6 +725,14 @@ def main(argv=None):
         for name, cnt in green_contacts:
             print(f"   {name}  {cnt:,}")
             csv_rows.append(("Top Green Bubble Contacts", name, cnt))
+
+    # --- Busiest groups ---
+    groups = get_groups(cur, year, contacts)
+    if groups:
+        print(f"\n👨‍👩‍👧 Top 10 Busiest Groups")
+        for name, cnt in groups:
+            print(f"   {name}  {cnt:,}")
+            csv_rows.append(("Top Groups", name, cnt))
 
     # --- Top 10 most texted contacts (yearly) ---
     print(f"\n👥 Top 10 Most Texted (one-on-one)")
