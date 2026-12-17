@@ -10,6 +10,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from message_db import GROUP, MessageDB, build_contacts, load_script  # noqa: E402
@@ -117,6 +118,38 @@ class BaselineTest(ReportTest):
         self.assertIn(">10<", svg)
         for private in ("Ann", "Example", "Secret", ANN, BOB):
             self.assertNotIn(private, svg)
+
+    def streak_card(self, *args):
+        self.contacts(("Ann", "Example", [ANN], []))
+        self.two_way_streak(self.messages.chat(ANN))
+        card = self.dir / "card.svg"
+        self.run_report("2025", "--card", str(card), *args)
+        svg = card.read_text(encoding="utf-8")
+        ElementTree.fromstring(svg)
+        return svg
+
+    def test_streak_name_is_used_as_typed(self):
+        svg = self.streak_card("--streak-name", "Mom & <Dad>")
+        self.assertIn("days in a row texting Mom &amp; &lt;Dad&gt;", svg)
+        self.assertNotIn("Ann", svg)
+
+    def test_long_streak_name_gets_smaller_text(self):
+        svg = self.streak_card("--streak-name", "my best friend in the whole wide world")
+        caption = next(line for line in svg.splitlines() if "days in a row" in line)
+        self.assertLess(int(caption.split('font-size="')[1].split('"')[0]), 42)
+
+    def test_streak_name_mistakes_are_explained(self):
+        for args in (["--card", "--streak-name"], ["--streak-name", "--card"], ["--streak-name", "Mom"]):
+            with self.assertRaises(SystemExit) as caught:
+                self.run_report("2025", *args)
+            self.assertIn("--streak-name", str(caught.exception.code))
+
+    def test_streak_name_without_a_streak(self):
+        self.messages.message(self.messages.chat(ANN), datetime(2025, 7, 1, 9))
+        card = self.dir / "card.svg"
+        out = self.run_report("2025", "--card", str(card), "--streak-name", "Mom")
+        self.assertIn("no streak", out)
+        self.assertNotIn("Mom", card.read_text(encoding="utf-8"))
 
     def test_failed_png_falls_back_to_svg(self):
         self.messages.message(self.messages.chat(ANN), datetime(2025, 7, 1, 9))
